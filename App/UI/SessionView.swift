@@ -60,9 +60,17 @@ struct SessionView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             let counts = model.verdictCounts
-            Text(
-                "^[\(counts[.reject, default: 0]) reject](inflect: true) → Recently Deleted. ^[\(counts[.keep, default: 0]) keeper](inflect: true) stay untouched in your library. One confirmation will follow."
-            )
+            let rejects = counts[.reject, default: 0]
+            let keeps = counts[.keep, default: 0]
+            if rejects > 0 {
+                Text(
+                    "^[\(rejects) reject](inflect: true) → Recently Deleted. ^[\(keeps) keeper](inflect: true) stay untouched in your library. One confirmation will follow."
+                )
+            } else {
+                Text(
+                    "^[\(keeps) keeper](inflect: true) stay untouched in your library. Nothing is marked for deletion."
+                )
+            }
         }
         .alert("Apply failed", isPresented: .constant(applyError != nil)) {
             Button("OK") { applyError = nil }
@@ -95,7 +103,10 @@ struct SessionView: View {
                 CameraConnectPanel(camera: model.camera)
             } else {
                 GridView(
-                    pagerIndex: $pagerIndex, revision: model.verdictRevision,
+                    pagerIndex: $pagerIndex,
+                    orderRevision: model.orderRevision,
+                    revision: model.verdictRevision,
+                    indexRevision: model.indexRevision,
                     imageRevision: model.imageRevision
                 )
                 .ignoresSafeArea(edges: .bottom)
@@ -157,9 +168,11 @@ struct SessionView: View {
                     Label("Add Photos", systemImage: "plus")
                 }
 
+                let applicable =
+                    model.verdictCounts[.keep, default: 0] + model.verdictCounts[.reject, default: 0]
                 Button("Apply") { confirmingApply = true }
                     .bold()
-                    .disabled(model.verdictCounts.isEmpty)
+                    .disabled(applicable == 0)
             }
         }
     }
@@ -196,7 +209,7 @@ struct SessionView: View {
         return VStack(spacing: 6) {
             if model.isCameraSession {
                 CameraStatusRow(
-                    camera: model.camera, itemIDs: model.items.map(\.id), showsConnect: !model.items.isEmpty)
+                    camera: model.camera, offlineItems: model.items, showsConnect: !model.items.isEmpty)
             }
             // Indexing progress: visible bar while the pass runs, gone when
             // done. Informational only — browsing is never gated on it.

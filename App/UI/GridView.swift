@@ -8,10 +8,12 @@ import UIKit
 struct GridView: UIViewControllerRepresentable {
     @Environment(AppModel.self) private var model
     @Binding var pagerIndex: PagerDestination?
+    let orderRevision: Int
     /// Passed in as a stored property so SwiftUI reliably re-invokes
     /// updateUIViewController when verdicts change — the model's plain-class
     /// IntentLog is invisible to observation.
     let revision: Int
+    let indexRevision: Int
     /// Camera sessions: thumbnails arrive after the grid first draws.
     let imageRevision: Int
 
@@ -22,7 +24,13 @@ struct GridView: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: GridViewController, context: Context) {
-        controller.reload(items: model.orderedItems, revision: revision, imageRevision: imageRevision)
+        controller.reload(
+            items: model.orderedItems,
+            orderRevision: orderRevision,
+            revision: revision,
+            indexRevision: indexRevision,
+            imageRevision: imageRevision
+        )
         if let target = model.gridReturn { controller.reveal(target) }
     }
 }
@@ -32,10 +40,13 @@ final class GridViewController: UIViewController {
     private let onTap: (Int) -> Void
 
     private var items: [CullItem] = []
+    private var lastOrderRevision = -1
     private var lastRevision = -1
+    private var lastIndexRevision = -1
     private var lastImageRevision = -1
     private var collectionView: UICollectionView!
     private var thumbnailSize = CGSize(width: 200, height: 200)
+    private var activeCachingSize: CGSize?
     /// The photo you came back from in the pager: ringed until you open
     /// another.
     private var returnedID: String?
@@ -75,7 +86,14 @@ final class GridViewController: UIViewController {
         let side = (view.bounds.width - (columns - 1) * 2) / columns
         layout.itemSize = CGSize(width: side, height: side)
         let scale = traitCollection.displayScale  // per-screen (Duo folds between two)
-        thumbnailSize = CGSize(width: side * scale, height: side * scale)
+        let newSize = CGSize(width: (side * scale).rounded(), height: (side * scale).rounded())
+        if newSize != thumbnailSize {
+            if activeCachingSize != nil {
+                model.imageProvider.stopCachingAll()
+                activeCachingSize = nil
+            }
+            thumbnailSize = newSize
+        }
     }
 
     /// Back from the pager: center the photo you were on and ring it.
@@ -106,20 +124,32 @@ final class GridViewController: UIViewController {
         }
     }
 
-    func reload(items: [CullItem], revision: Int, imageRevision: Int) {
-        let itemsChanged = items.map(\.id) != self.items.map(\.id)
+    func reload(
+        items: [CullItem],
+        orderRevision: Int,
+        revision: Int,
+        indexRevision: Int,
+        imageRevision: Int
+    ) {
+        let itemsChanged = orderRevision != lastOrderRevision || items.count != self.items.count
+        let verdictsChanged = revision != lastRevision
+        let badgesChanged = indexRevision != lastIndexRevision
         let imagesChanged = imageRevision != lastImageRevision
-        guard itemsChanged || revision != lastRevision || imagesChanged else { return }
+        guard itemsChanged || verdictsChanged || badgesChanged || imagesChanged else { return }
+        lastOrderRevision = orderRevision
         lastRevision = revision
+        lastIndexRevision = indexRevision
         lastImageRevision = imageRevision
         if itemsChanged {
             self.items = items
             model.imageProvider.stopCachingAll()
+            activeCachingSize = nil
             collectionView?.reloadData()
         } else {
-            // Verdict/index change: refresh visible badges (and, for camera
-            // sessions, thumbnails that just arrived) — no relayout churn.
-            for indexPath in collectionView?.indexPathsForVisibleItems ?? [] {
+            // Verdict/index/image change: refresh visible cells only (~24 cells,
+            // O(1) even on a 4,000-photo shoot) — no relayout churn.
+            for indexPath in collectionView?.indexPathsForVisibleItems ?? []
+            where self.items.indices.contains(indexPath.item) {
                 if let cell = collectionView.cellForItem(at: indexPath) as? ThumbCell {
                     configureBadges(cell, item: self.items[indexPath.item])
                     if imagesChanged { loadImage(into: cell, item: self.items[indexPath.item]) }
@@ -192,11 +222,16 @@ extension GridViewController: UICollectionViewDataSource, UICollectionViewDelega
 
 extension GridViewController: UICollectionViewDataSourcePrefetching {
     func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
-        model.imageProvider.startCaching(indexPaths.map { items[$0.item] }, targetSize: thumbnailSize)
+        let valid = indexPaths.compactMap { items.indices.contains($0.item) ? items[$0.item] : nil }
+        guard !valid.isEmpty else { return }
+        activeCachingSize = thumbnailSize
+        model.imageProvider.startCaching(valid, targetSize: thumbnailSize)
     }
 
     func collectionView(_ collectionView: UICollectionView, cancelPrefetchingForItemsAt indexPaths: [IndexPath]) {
-        model.imageProvider.stopCaching(indexPaths.map { items[$0.item] }, targetSize: thumbnailSize)
+        let valid = indexPaths.compactMap { items.indices.contains($0.item) ? items[$0.item] : nil }
+        guard !valid.isEmpty else { return }
+        model.imageProvider.stopCaching(valid, targetSize: activeCachingSize ?? thumbnailSize)
     }
 }
 

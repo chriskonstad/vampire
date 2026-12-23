@@ -93,15 +93,22 @@ struct PagerView: View {
         }
         .onDisappear { model.pagerAnchorID = nil }
         .onChange(of: currentAsset?.id) { _, _ in
+            if isZoomedIn { isZoomedIn = false }
             focusLoader()
         }
         .onChange(of: model.order) { old, new in
             // New shots, re-clustering or a re-sort: stay on the same photo;
             // bursts re-ranked off screen go back to their (new) top.
             for stackID in position.reconcile(from: old, to: new) { topResets[stackID] = UUID() }
+            if let target = position.pendingPhotoID(inStack: position.stackID) {
+                burstScroll = BurstScroll(stackID: position.stackID, photoID: target, animated: false)
+                expireLater()
+            }
+            focusLoader()
         }
         .onChange(of: model.imageRevision) { _, _ in
-            // Camera frames landed in the cache: upgrade stand-ins in view.
+            // Camera frames landed in the cache: clear retry exhaustion and upgrade stand-ins.
+            loader?.noteUpstreamChanged()
             focusLoader()
         }
     }
@@ -144,7 +151,7 @@ struct PagerView: View {
             FaceStripView(assetID: currentAsset?.id)
                 .frame(height: 64)
             // The HUD: every extracted signal, as skimmable chips.
-            SignalStripView(record: currentAsset.flatMap { model.index[$0.id] })
+            CurrentSignalStripView(assetID: currentAsset?.id)
             pager
             positionBar
             ratingBar
@@ -179,7 +186,7 @@ struct PagerView: View {
                 HStack(spacing: 4) {
                     FaceStripView(assetID: currentAsset?.id, cropSize: 56)
                         .fixedSize(horizontal: true, vertical: false)
-                    SignalStripView(record: currentAsset.flatMap { model.index[$0.id] })
+                    CurrentSignalStripView(assetID: currentAsset?.id)
                 }
                 .frame(height: 76)
                 pager
@@ -238,7 +245,7 @@ struct PagerView: View {
                 .frame(width: 76)
             ZStack(alignment: .top) {
                 pager
-                SignalStripView(record: currentAsset.flatMap { model.index[$0.id] })
+                CurrentSignalStripView(assetID: currentAsset?.id)
                     .padding(.top, 2)
             }
             .overlay(alignment: .bottom) { positionBar }
@@ -292,17 +299,11 @@ struct PagerView: View {
     private var counterView: some View {
         // The camera line is always laid out (blank when unknown) so the
         // header height never changes while paging between photos.
-        let camera =
-            currentAsset
-            .flatMap { model.index[$0.id]?.cameraModel }
-        return VStack(spacing: 2) {
+        VStack(spacing: 2) {
             Text("\(currentStackIndex + 1) / \(model.order.stacks.count)")
                 .font(.caption.bold())
                 .monospacedDigit()
-            Text(camera ?? " ")
-                .font(.system(size: 8))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            CameraModelLabel(assetID: currentAsset?.id)
         }
     }
 
@@ -369,19 +370,22 @@ struct PagerView: View {
     /// Folding/unfolding (iPhone Duo) or rotating changes the viewport:
     /// size previews to it, and re-focus so frames in view upgrade.
     private func viewportChanged(_ size: CGSize) {
-        viewportKey = "\(Int(size.width))x\(Int(size.height))"
+        let nextKey = "\(Int(size.width))x\(Int(size.height))"
+        if nextKey != viewportKey {
+            viewportKey = nextKey
+            // Rebuilding `.id(viewportKey)` recreates scroll views at 1× zoom.
+            if isZoomedIn { isZoomedIn = false }
+        }
         loader?.updateViewport(size, scale: displayScale)
         focusLoader()
     }
 
     private func focusLoader() {
-        guard let asset = currentAsset else { return }
+        guard let asset = currentAsset,
+            let index = model.order.flatIndex(of: asset.id)
+        else { return }
         model.pagerAnchorID = asset.id
-        // Display order: inside a best-first burst the neighbors you'll
-        // swipe to are the stack's, not the clock's.
-        let items = model.orderedItems
-        guard let index = items.firstIndex(where: { $0.id == asset.id }) else { return }
-        loader?.focus(on: index, in: items)
+        loader?.focus(on: index, flatIDs: model.order.flat, item: model.item(withID:))
     }
 
     // MARK: - Header
@@ -560,7 +564,7 @@ struct PagerView: View {
         PagerFrameView(
             loader: loader,
             itemID: asset.id,
-            record: model.index[asset.id],
+            isActive: asset.id == currentAsset?.id,
             showsAFOverlay: showsAFOverlay,
             onZoomChange: { isZoomedIn = $0 }
         )
@@ -760,24 +764,45 @@ struct PagerView: View {
     }
 }
 
+/// Isolated subviews that subscribe to `model.index` ONLY for the current or
+/// near frames, preventing background indexing on a 4,000-photo shoot from
+/// re-evaluating `PagerView.body` and re-diffing all 4,000 `TabView` pages.
+private struct CurrentSignalStripView: View {
+    @Environment(AppModel.self) private var model
+    let assetID: String?
+
+    var body: some View {
+        SignalStripView(record: assetID.flatMap { model.index[$0] })
+    }
+}
+
+private struct CameraModelLabel: View {
+    @Environment(AppModel.self) private var model
+    let assetID: String?
+
+    var body: some View {
+        Text(assetID.flatMap { model.index[$0]?.cameraModel } ?? " ")
+            .font(.system(size: 8))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+    }
+}
+
 /// One pager frame. Its own View (not an inline builder) on purpose: the
-/// loader's `revision` must be read in a `body` SwiftUI tracks. Read inside
-/// the paged TabView/ScrollView content closures, invalidations were dropped
-/// and frames sat on the spinner until any unrelated state change ("image
-/// stuck until tap").
+/// loader's `revision` and `model.index` are read only inside `isNear` so
+/// far-away frames in a 4,000-photo session never re-render during indexing.
 private struct PagerFrameView: View {
+    @Environment(AppModel.self) private var model
     let loader: PagerImageLoader?
     let itemID: String
-    let record: AssetIndexRecord?
+    let isActive: Bool
     let showsAFOverlay: Bool
     let onZoomChange: (Bool) -> Void
 
     var body: some View {
         ZStack {
-            // Only frames within reach watch for new images: with all 24 of
-            // a long burst redrawing on every image that landed, scrolling
-            // stuttered. The rest show what's cached, else black.
             let isNear = loader?.window.contains(itemID) ?? false
+            let record: AssetIndexRecord? = isNear ? model.index[itemID] : nil
             if isNear { let _ = loader?.revision }
             if let image = loader?.cachedImage(for: itemID) {
                 ZoomablePhotoView(
@@ -786,6 +811,7 @@ private struct PagerFrameView: View {
                     salientRect: record?.salientRect,
                     horizonDegrees: record?.horizonDegrees,
                     showsAFOverlay: showsAFOverlay,
+                    isActive: isActive,
                     onZoomChange: onZoomChange
                 )
             } else if !isNear {

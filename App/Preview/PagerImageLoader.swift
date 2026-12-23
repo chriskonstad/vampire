@@ -56,14 +56,29 @@ final class PagerImageLoader {
         core.image(for: itemID)
     }
 
+    /// Upstream pixels landed (e.g. camera preview finished over Wi-Fi):
+    /// reset retry exhaustion so the frame on screen re-requests immediately.
+    func noteUpstreamChanged() {
+        core.noteUpstreamChanged()
+    }
+
     /// Pager moved (or new frames landed): current frame first, neighbors
     /// behind it, nearest first for sources that fetch over the network.
-    func focus(on index: Int, in items: [CullItem]) {
-        guard items.indices.contains(index) else { return }
-        let range = max(0, index - core.radius)...min(items.count - 1, index + core.radius)
-        for i in range { itemsByID[items[i].id] = items[i] }
-        provider.prioritize(range.sorted { abs($0 - index) < abs($1 - index) }.map { items[$0] })
-        apply(core.focus(on: index, in: items.map(\.id)))
+    /// Uses `flatIDs` (`CullOrder.flat`) directly so 4,000-photo sessions
+    /// never allocate or scan a 4,000-element array on every swipe or tick.
+    func focus(on index: Int, flatIDs: [String], item lookup: (String) -> CullItem?) {
+        guard flatIDs.indices.contains(index) else { return }
+        let range = max(0, index - core.radius)...min(flatIDs.count - 1, index + core.radius)
+        var prioritized: [CullItem] = []
+        for i in range.sorted(by: { abs($0 - index) < abs($1 - index) }) {
+            let id = flatIDs[i]
+            if let found = lookup(id) {
+                itemsByID[id] = found
+                prioritized.append(found)
+            }
+        }
+        provider.prioritize(prioritized)
+        apply(core.focus(on: index, in: flatIDs))
         if core.window != window { window = core.window }
         itemsByID = itemsByID.filter { core.window.contains($0.key) }
     }

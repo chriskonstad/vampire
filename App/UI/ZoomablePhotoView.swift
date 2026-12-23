@@ -15,6 +15,9 @@ struct ZoomablePhotoView: UIViewRepresentable {
     var salientRect: NormalizedRect?
     var horizonDegrees: Double?
     let showsAFOverlay: Bool
+    /// Only the active frame may lock ancestor paging while zoomed; off-screen
+    /// siblings reset to 1× when navigated away from.
+    var isActive = true
     /// Fires on zoomed-in/out transitions so the pager can disable paging
     /// while zoomed (Photos behavior: zoomed drags pan, never page).
     var onZoomChange: ((Bool) -> Void)?
@@ -30,7 +33,8 @@ struct ZoomablePhotoView: UIViewRepresentable {
             focusLocation: focusLocation,
             salientRect: salientRect,
             horizonDegrees: horizonDegrees,
-            showsOverlay: showsAFOverlay
+            showsOverlay: showsAFOverlay,
+            isActive: isActive
         )
     }
 }
@@ -50,6 +54,7 @@ final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRe
     private var salientRect: NormalizedRect?
     private var horizonDegrees: Double?
     private var showsOverlay = true
+    private var isActivePage = true
     /// Press-and-hold peek: the AF box hides while the finger is down so the
     /// subject underneath is checkable, and returns on release.
     private var isPeeking = false
@@ -119,13 +124,17 @@ final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRe
 
     func configure(
         image: UIImage?, focusLocation: FocusLocation?, salientRect: NormalizedRect?, horizonDegrees: Double?,
-        showsOverlay: Bool
+        showsOverlay: Bool, isActive: Bool
     ) {
+        let deactivated = isActivePage && !isActive
+        isActivePage = isActive
         if imageView.image !== image {
             imageView.image = image
             zoomScale = 1
             lastLayoutSize = .zero  // force re-fit
             setNeedsLayout()
+        } else if deactivated, zoomScale > minimumZoomScale {
+            setZoomScale(minimumZoomScale, animated: false)
         }
         self.focusLocation = focusLocation
         self.salientRect = salientRect
@@ -134,7 +143,7 @@ final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRe
         layoutAFBox()
         layoutSalientBox()
         layoutHorizon()
-        updateGestureOwnership()  // zoom may have been reset programmatically
+        updateGestureOwnership()  // zoom or active state may have changed programmatically
     }
 
     override func layoutSubviews() {
@@ -276,13 +285,19 @@ final class PhotoZoomScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRe
     /// the TabView's internal pager and the burst stack — are disabled
     /// directly while zoomed and re-enabled at 1×.
     private func updateGestureOwnership() {
-        let zoomedIn = zoomScale > minimumZoomScale + 0.01
+        let zoomedIn = isActivePage && zoomScale > minimumZoomScale + 0.01
         alwaysBounceHorizontal = zoomedIn
         alwaysBounceVertical = zoomedIn
-        setAncestorScrolling(enabled: !zoomedIn)
-        if zoomedIn != lastReportedZoomedIn {
-            lastReportedZoomedIn = zoomedIn
-            onZoomChange?(zoomedIn)
+        if isActivePage {
+            setAncestorScrolling(enabled: !zoomedIn)
+            if zoomedIn != lastReportedZoomedIn {
+                lastReportedZoomedIn = zoomedIn
+                onZoomChange?(zoomedIn)
+            }
+        } else if lastReportedZoomedIn {
+            lastReportedZoomedIn = false
+            setAncestorScrolling(enabled: true)
+            onZoomChange?(false)
         }
     }
 

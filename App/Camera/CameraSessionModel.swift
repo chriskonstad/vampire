@@ -5,16 +5,9 @@ import SwiftUI
 import UIKit
 import VampireIndex
 
-/// The camera side of a camera culling session: connect to the A7RV over
-/// PTP/IP, list the card, prefetch every frame's thumbnail + upright preview
-/// into the session cache (indexing each one exactly like the library
-/// indexer), and import keepers.
-///
-/// Culling itself — journal, bursts, HUD, grid, pager — is the shared
-/// session UI in AppModel; this model feeds it through the hooks below.
-/// Culling never depends on the live connection: once a frame is cached it
-/// stays cullable if the camera drops (sleep, range, power). Only Import needs
-/// the camera, and it reconnects first. Process-lifetime singleton.
+/// Camera side of a wireless culling session: PTP/IP link, card listing,
+/// pipelined thumbnail + preview prefetch, and keeper RAW imports. Process
+/// singleton feeding the shared `AppModel` culling UI.
 @MainActor
 @Observable
 final class CameraSessionModel {
@@ -30,38 +23,31 @@ final class CameraSessionModel {
     private(set) var phase: Phase = .disconnected
     private(set) var photos: [CameraPhoto] = []
     private var photosByIndexID: [String: CameraPhoto] = [:]
-    private(set) var thumbnails: [String: UIImage] = [:]
-    /// indexID → upright preview in the session cache.
-    private(set) var previews: [String: URL] = [:]
+    @ObservationIgnored private let thumbnailMemoryCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 400
+        return c
+    }()
+    @ObservationIgnored private var previews: [String: URL] = [:]
+    private(set) var cachedCount = 0
     private(set) var importProgress: (done: Int, total: Int)?
-    /// Fraction of the RAW currently streaming (0...1).
     private(set) var importFileFraction: Double = 0
-    /// True while an import is paused waiting for the camera to come back.
     private(set) var importWaitingForCamera = false
     private(set) var lastImportSummary: String?
-    /// True while the link is down and the model is trying to get it back.
     private(set) var isReconnecting = false
-    /// indexIDs already imported to Photos — persisted so a relaunch never
-    /// imports a keeper twice.
     private(set) var imported: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "camera.imported") ?? []) {
         didSet { UserDefaults.standard.set(Array(imported), forKey: "camera.imported") }
     }
 
     var isConnected: Bool { if case .connected = phase { true } else { false } }
-    var cachedCount: Int { photos.filter { previewURL(forIndexID: $0.indexID) != nil }.count }
 
     // MARK: Hooks into the shared culling session (set by AppModel)
 
-    /// The card listing changed (connect / reconnect / new shots).
+    @ObservationIgnored var indexStore: IndexStore?
     @ObservationIgnored var onPhotosListed: (([CameraPhoto]) -> Void)?
-    /// A frame landed in the cache; record/faces are nil when it was already
-    /// indexed in an earlier run (pixels re-fetched, Vision skipped).
     @ObservationIgnored var onFrameCached: ((CameraPhoto, AssetIndexRecord?, [FaceRecord]) -> Void)?
-    /// Thumbnails or previews became available — views should re-ask.
     @ObservationIgnored var onImagesChanged: (() -> Void)?
-    /// Whether an indexID still needs the Vision/MakerNotes pass.
     @ObservationIgnored var needsAnalysis: ((String) -> Bool)?
-    /// Current keepers (indexIDs), read live so ones marked mid-import join.
     @ObservationIgnored var keeperIDs: (() -> Set<String>)?
 
     var pendingImports: [CameraPhoto] {
@@ -70,13 +56,14 @@ final class CameraSessionModel {
     }
 
     func photo(forIndexID id: String) -> CameraPhoto? { photosByIndexID[id] }
-    /// Sony's small thumbnail if it was fetched this run (no disk access;
-    /// the image provider loads cached ones off the main thread).
-    func memoryThumbnail(forIndexID id: String) -> UIImage? { thumbnails[id] }
+    /// Sony's small thumbnail if recently fetched (no disk access).
+    func memoryThumbnail(forIndexID id: String) -> UIImage? {
+        thumbnailMemoryCache.object(forKey: id as NSString)
+    }
 
     /// Sony's small thumbnail is in memory or on disk.
     func hasThumbnail(forIndexID id: String) -> Bool {
-        thumbnails[id] != nil || thumbnailsOnDisk.contains(id)
+        thumbnailsOnDisk.contains(id) || thumbnailMemoryCache.object(forKey: id as NSString) != nil
     }
 
     /// Upright cull preview: fetched this run, else the on-disk cache.
@@ -85,12 +72,19 @@ final class CameraSessionModel {
         return previewsOnDisk.contains(id) ? cache.previewURL(forIndexID: id) : nil
     }
 
+    func cachedCount(among ids: [String]) -> Int {
+        guard !ids.isEmpty else { return cachedCount }
+        var total = 0
+        for id in ids where previews[id] != nil || previewsOnDisk.contains(id) { total += 1 }
+        return total
+    }
+
     /// A cached preview couldn't be read (iOS purged Caches): forget it so
     /// the prefetcher fetches it again.
     func previewMissing(indexID id: String) {
-        previews[id] = nil
-        previewsOnDisk.remove(id)
-        if isConnected { startPrefetch() }
+        let had = previews.removeValue(forKey: id) != nil || previewsOnDisk.remove(id) != nil
+        if had, photosByIndexID[id] != nil { cachedCount = max(0, cachedCount - 1) }
+        if isConnected, prefetchTask == nil { startPrefetch() }
     }
 
     /// Index IDs with files in the on-disk cache (inventoried at launch).
@@ -133,16 +127,28 @@ final class CameraSessionModel {
         Self.appendToFile(stamped)
     }
 
+    nonisolated private static let logQueue = DispatchQueue(label: "app.vampire.camera-log", qos: .utility)
+    nonisolated private static let maxLogBytes: UInt64 = 2 * 1024 * 1024
+
     nonisolated private static func appendToFile(_ line: String) {
-        guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
-        let url = dir.appendingPathComponent("camera-log.txt")
-        let bytes = Data((line + "\n").utf8)
-        if let handle = try? FileHandle(forWritingTo: url) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: bytes)
-        } else {
-            try? bytes.write(to: url)
+        logQueue.async {
+            guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+            let url = dir.appendingPathComponent("camera-log.txt")
+            if let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64),
+                size > maxLogBytes
+            {
+                let prev = dir.appendingPathComponent("camera-log.prev.txt")
+                try? FileManager.default.removeItem(at: prev)
+                try? FileManager.default.moveItem(at: url, to: prev)
+            }
+            let bytes = Data((line + "\n").utf8)
+            if let handle = try? FileHandle(forWritingTo: url) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: bytes)
+            } else {
+                try? bytes.write(to: url, options: .atomic)
+            }
         }
     }
 
@@ -228,22 +234,9 @@ final class CameraSessionModel {
     /// (nil when fine). Replaces stacked transport/join errors in the UI.
     private(set) var connectProblem: String?
 
-    /// The one Connect. The camera is (almost) always on its own Wi-Fi
-    /// Direct network in the field, so that comes first:
-    ///
-    /// - Camera network saved → on it already, or join it → connect.
-    /// - None saved, from a tap (`interactive`) → camera Wi-Fi picker →
-    ///   one-time password → join → connect.
-    /// - The current (e.g. home) Wi-Fi is searched only by
-    ///   `searchThisNetwork()`, or quietly when nothing is saved and this
-    ///   isn't a tap (session open / auto-reconnect never pop UI).
     @discardableResult
     func findAndConnect(interactive: Bool = true) -> Task<Bool, Never> {
-        // One flow at a time: a second trigger (tap, foreground, network
-        // change, auto-reconnect) joins the one already running.
         if let connectFlow {
-            // A tap during a quiet (prompt-free) attempt gets the full flow
-            // once the quiet one is done.
             guard interactive, !connectFlowIsInteractive else { return connectFlow }
             return Task {
                 if await connectFlow.value { return true }
@@ -259,15 +252,10 @@ final class CameraSessionModel {
                 isSearching = false
                 connectFlow = nil
             }
-            // Already on the camera's network (iOS rejoins a saved one by
-            // itself)? Connect — no join, no system prompt.
             if let host = await reachableCamera() {
                 return await finishConnect(found: host, notFound: "")
             }
             if !interactive {
-                // Quiet triggers (session open, auto-reconnect, foreground)
-                // never ask iOS to join: every ask is a system prompt, and
-                // with the camera off they'd pile up.
                 if link.hasSavedCamera {
                     connectProblem = "Camera not found. Turn it on and tap Connect."
                     phase = .failed(connectProblem ?? "")
@@ -367,10 +355,13 @@ final class CameraSessionModel {
     }
 
     private func wifiChanged(up: Bool, gateways: [String]) {
-        defer { lastGateways = gateways }
         guard autoConnects, up, gateways != lastGateways, !isConnected,
             phase != .connecting, connectFlow == nil
-        else { return }
+        else {
+            if !up { lastGateways = [] }
+            return
+        }
+        lastGateways = gateways
         Task {
             // Sony's Wi-Fi Direct gateway, or the saved camera SSID.
             let onCamera: Bool
@@ -391,15 +382,22 @@ final class CameraSessionModel {
     /// search the phone's current Wi-Fi instead of the camera's own.
     @discardableResult
     func searchThisNetwork() -> Task<Bool, Never> {
+        if let connectFlow { return connectFlow }
         isSearching = true
         connectProblem = nil
+        connectFlowIsInteractive = true
         record("searching this Wi-Fi for the camera…")
-        return Task {
-            defer { isSearching = false }
+        let flow = Task {
+            defer {
+                isSearching = false
+                connectFlow = nil
+            }
             return await finishConnect(
                 found: await CameraFinder.find(preferred: cameraIP, log: logSink),
                 notFound: "No camera on this Wi-Fi.")
         }
+        connectFlow = flow
+        return flow
     }
 
     private var linkProblem: String? {
@@ -431,16 +429,14 @@ final class CameraSessionModel {
         Task { await client?.disconnect() }
     }
 
-    /// Called when the app returns to the foreground: the socket usually died
-    /// while asleep, so quietly reconnect if there's work left.
+    /// Called when the app returns to the foreground: never tear down a live
+    /// connection (a background RAW import may be mid-flight); only kick
+    /// prefetch if idle, or quietly reconnect if the link actually dropped.
     func resumeIfNeeded() {
-        guard wantsLink, phase != .connecting else { return }
-        if isConnected, cachedCount < photos.count {
-            record("foreground: reconnecting")
-            connect()
-        } else if !isConnected {
-            // Only knock if the camera's answering; otherwise let the quiet
-            // reconnect loop wait for it (no 20s connect timeouts).
+        guard wantsLink, phase != .connecting, connectFlow == nil else { return }
+        if isConnected {
+            if prefetchTask == nil, cachedCount < photos.count { startPrefetch() }
+        } else {
             Task {
                 if await reachableCamera() != nil {
                     record("foreground: reconnecting")
@@ -452,15 +448,21 @@ final class CameraSessionModel {
         }
     }
 
-    /// The card listing is the truth: adopt it wholesale (new shots in,
-    /// removed shots out, along with their cached pixels).
     private func merge(_ list: [CameraPhoto]) {
         let result = CardListing.merge(known: photos, list: list)
         photos = result.photos
         photosByIndexID = Dictionary(photos.map { ($0.indexID, $0) }, uniquingKeysWith: { a, _ in a })
+        planner.setPhotos(photos)
         forgetFiles(result.gone)
+        recomputeCachedCount()
         record("\(list.count) on card, \(result.fresh.count) new, \(result.gone.count) gone")
         onPhotosListed?(photos)
+    }
+
+    private func recomputeCachedCount() {
+        var count = 0
+        for p in photos where previews[p.indexID] != nil || previewsOnDisk.contains(p.indexID) { count += 1 }
+        cachedCount = count
     }
 
     /// Shots that left the card: drop their imported marker and cached
@@ -473,12 +475,13 @@ final class CameraSessionModel {
 
     private func forgetFiles(_ ids: some Sequence<String>) {
         for id in ids {
-            thumbnails[id] = nil
+            thumbnailMemoryCache.removeObject(forKey: id as NSString)
             previews[id] = nil
             previewsOnDisk.remove(id)
             thumbnailsOnDisk.remove(id)
             cache.removeFiles(forIndexID: id)
         }
+        recomputeCachedCount()
     }
 
     /// The connection died mid-operation: keep everything cached, drop to
@@ -544,75 +547,148 @@ final class CameraSessionModel {
         return error is PTPWireError  // a malformed frame desyncs the stream
     }
 
-    // MARK: - Prefetch into the session cache
+    // MARK: - Parallel pipelined prefetch into the session cache
 
-    /// Thumbnails for everything first (cheap, fills the grid), then full
-    /// cull frames in capture order, prioritizing whatever the user opened.
+    @ObservationIgnored private var planner = CameraPrefetchPlanner()
+
+    func setDisplayOrder(_ ids: [String]) {
+        planner.setDisplayOrder(ids, fallbackPhotos: photos)
+    }
+
+    func prioritize(indexIDs: [String]) {
+        planner.setPriority(indexIDs)
+        if isConnected, prefetchTask == nil, cachedCount < photos.count { startPrefetch() }
+    }
+
+    private struct WorkerOutcome: Sendable {
+        let photo: CameraPhoto
+        let bytes: Int
+        let start: ContinuousClock.Instant
+        let result: Result<CameraFrameCache.Processed, Error>
+    }
+
+    /// Producer–consumer pipeline: keeps the single-session PTP socket busy
+    /// while up to 3 background workers run ImageIO + Vision + SQLite writes.
     private func startPrefetch() {
         prefetchTask?.cancel()
         guard let client else { return }
-        prefetchTask = Task {
-            // Frames with a cached preview don't need Sony's thumbnail at all.
-            for photo in photos
-            where !hasThumbnail(forIndexID: photo.indexID) && previewURL(forIndexID: photo.indexID) == nil {
-                guard !Task.isCancelled else { return }
-                do {
-                    let data = try await client.thumbnail(for: photo)
-                    if let image = UIImage(data: data) {
-                        try? data.write(to: cache.thumbnailURL(forIndexID: photo.indexID))
-                        thumbnailsOnDisk.insert(photo.indexID)
-                        thumbnails[photo.indexID] = image
+        planner.resetCursors()
+        prefetchTask = Task { @MainActor in
+            defer { prefetchTask = nil }
+            await withTaskGroup(of: WorkerOutcome.self) { @MainActor group in
+                var activeWorkers = 0
+                var inFlight = Set<String>()
+                var failed = Set<String>()
+                var unnotifiedThumbs = 0
+
+                @MainActor func flushThumbs() {
+                    if unnotifiedThumbs > 0 {
+                        unnotifiedThumbs = 0
                         onImagesChanged?()
                     }
-                } catch  where Self.isConnectionLoss(error) {
-                    lostConnection(error)
-                    return
-                } catch {
-                    record("thumbnail \(photo.filename) failed: \(error)")
                 }
-            }
-            var failed = Set<String>()
-            while !Task.isCancelled {
-                let needed = { (p: CameraPhoto) in
-                    self.previewURL(forIndexID: p.indexID) == nil && !failed.contains(p.indexID)
+                @MainActor func consume(_ outcome: WorkerOutcome) {
+                    activeWorkers -= 1
+                    inFlight.remove(outcome.photo.indexID)
+                    switch outcome.result {
+                    case .success(let processed):
+                        finishFrame(outcome.photo, processed: processed, bytes: outcome.bytes, start: outcome.start)
+                    case .failure(let error):
+                        failed.insert(outcome.photo.indexID)
+                        record("skipping \(outcome.photo.filename) for now: \(error)")
+                    }
                 }
-                guard let next = priority.first(where: needed) ?? photos.first(where: needed) else { break }
-                do {
-                    try await fetchFrame(next, client: client)
-                } catch  where Self.isConnectionLoss(error) {
-                    lostConnection(error)
-                    return
-                } catch {
-                    // One bad frame must not end the session; retried on the
-                    // next connect.
-                    record("skipping \(next.filename) for now: \(error)")
-                    failed.insert(next.indexID)
+
+                while !Task.isCancelled {
+                    let nextWork = planner.next(
+                        hasPreview: { self.previewURL(forIndexID: $0) != nil },
+                        hasThumbnail: { self.hasThumbnail(forIndexID: $0) },
+                        inFlight: inFlight,
+                        failed: failed
+                    )
+                    guard let nextWork else { break }
+
+                    switch nextWork {
+                    case .thumbnail(let photo):
+                        do {
+                            let data = try await client.thumbnail(for: photo)
+                            let thumbURL = cache.thumbnailURL(forIndexID: photo.indexID)
+                            let decoded = await Task.detached(priority: .utility) { () -> UIImage? in
+                                guard let img = Downsampler.downsample(data: data, maxPixelSize: 320) else {
+                                    return nil
+                                }
+                                try? data.write(to: thumbURL, options: .atomic)
+                                return img
+                            }.value
+                            if let decoded {
+                                thumbnailsOnDisk.insert(photo.indexID)
+                                thumbnailMemoryCache.setObject(decoded, forKey: photo.indexID as NSString)
+                                unnotifiedThumbs += 1
+                                if unnotifiedThumbs >= 8 { flushThumbs() }
+                            }
+                        } catch  where Self.isConnectionLoss(error) {
+                            flushThumbs()
+                            lostConnection(error)
+                            return
+                        } catch {
+                            record("thumbnail \(photo.filename) failed: \(error)")
+                        }
+
+                    case .preview(let photo):
+                        flushThumbs()
+                        while activeWorkers >= 3, let done = await group.next() { consume(done) }
+                        guard !Task.isCancelled else { break }
+                        let id = photo.indexID
+                        inFlight.insert(id)
+                        let start = ContinuousClock.now
+                        let analyze = needsAnalysis?(id) ?? true
+                        do {
+                            let preview = try await client.cullPreview(for: photo, includeHead: analyze)
+                            let cache = self.cache
+                            let store = self.indexStore
+                            activeWorkers += 1
+                            group.addTask {
+                                let result = await Task.detached(priority: .userInitiated) {
+                                    Result {
+                                        let out = try cache.process(
+                                            photo, screennail: preview.image,
+                                            metadata: preview.metadata, analyze: analyze)
+                                        if let record = out.record, let store {
+                                            try? store.upsert(record)
+                                            try? store.replaceFaces(out.faces, forAsset: record.assetID)
+                                        }
+                                        return out
+                                    }
+                                }.value
+                                return WorkerOutcome(
+                                    photo: photo, bytes: preview.image.count, start: start, result: result)
+                            }
+                        } catch  where Self.isConnectionLoss(error) {
+                            inFlight.remove(id)
+                            lostConnection(error)
+                            return
+                        } catch {
+                            inFlight.remove(id)
+                            failed.insert(id)
+                            record("skipping \(photo.filename) for now: \(error)")
+                        }
+                    }
                 }
+                flushThumbs()
+                while let done = await group.next() { consume(done) }
             }
             if !Task.isCancelled { record("all \(photos.count) frames cached — safe to disconnect") }
         }
     }
 
-    /// Photos the user is looking at; prefetch serves these first.
-    private var priority: [CameraPhoto] = []
-
-    /// The pager's window, nearest first: fetch these before anything else.
-    /// (It used to take one ID plus the next few in *card* order — oldest
-    /// first, the opposite of paging through a burst — and each neighbor's
-    /// request overwrote the last, so the frame on screen waited.)
-    func prioritize(indexIDs: [String]) {
-        priority = indexIDs.compactMap { photosByIndexID[$0] }
-    }
-
-    private func fetchFrame(_ photo: CameraPhoto, client: SonyCameraClient) async throws {
-        let start = ContinuousClock.now
-        let analyze = needsAnalysis?(photo.indexID) ?? true
-        let preview = try await client.cullPreview(for: photo, includeHead: analyze)
-        let cache = self.cache
-        let processed = try await Task.detached(priority: .userInitiated) {
-            try cache.process(photo, screennail: preview.image, metadata: preview.metadata, analyze: analyze)
-        }.value
+    private func finishFrame(
+        _ photo: CameraPhoto, processed: CameraFrameCache.Processed,
+        bytes: Int, start: ContinuousClock.Instant
+    ) {
+        let wasNew = previews[photo.indexID] == nil && !previewsOnDisk.contains(photo.indexID)
         previews[photo.indexID] = processed.previewURL
+        previewsOnDisk.insert(photo.indexID)
+        if wasNew, photosByIndexID[photo.indexID] != nil { cachedCount += 1 }
         onFrameCached?(photo, processed.record, processed.faces)
         onImagesChanged?()
         let elapsed = ContinuousClock.now - start
@@ -621,27 +697,18 @@ final class CameraSessionModel {
                 "AF \($0.focusLocation == nil ? "–" : "✓"), \($0.faceCount) faces, \($0.cameraModel ?? "no model")"
             } ?? "already indexed"
         record(
-            "cached \(photo.filename) \(preview.image.count / 1024)KB, \(detail), "
+            "cached \(photo.filename) \(bytes / 1024)KB, \(detail), "
                 + elapsed.formatted(.units(allowed: [.seconds, .milliseconds], width: .narrow)))
     }
 
     // MARK: - Import keepers
 
-    /// Imports kept originals into Photos. Resumable: if the camera drops
-    /// mid-import, it waits for the link (auto-reconnect) and picks up with
-    /// the next unimported keeper — keepers marked meanwhile join the queue.
-    /// Additive only: rejects are never touched on the card.
     func importKeepers() {
         guard importTask == nil, !pendingImports.isEmpty else { return }
         wantsLink = true
         var done = 0
         var doneBytes: Int64 = 0
         var skipped = Set<String>()
-        // Survive backgrounding and the Lock Screen: a continued-processing
-        // task (system Live Activity with progress + cancel). If the system
-        // won't grant one, fall back to keeping the screen awake so
-        // auto-lock can't suspend the app mid-RAW. Either way the import
-        // resumes at the byte it stopped if it is interrupted.
         let count = pendingImports.count
         let work = ContinuedWork(
             title: "Importing \(count) keeper\(count == 1 ? "" : "s")",
@@ -728,6 +795,6 @@ final class CameraSessionModel {
     private static func partialImportURL(for photo: CameraPhoto) -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("camera-imports", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("\(photo.slot)-\(photo.contentID)-\(photo.filename)")
+        return dir.appendingPathComponent(CameraFrameIdentity.partialImportFileName(for: photo))
     }
 }

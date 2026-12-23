@@ -49,9 +49,12 @@ struct FaceStripView: View {
                 }
             }
         }
-        // Camera sessions: re-crop when the full preview replaces the
-        // thumbnail stand-in (imageRevision bumps as frames land).
-        .task(id: "\(assetID ?? "")#\(model.isCameraSession ? model.imageRevision : 0)") {
+        // Re-crop when indexing finishes on the current library photo, or when
+        // the full preview replaces a camera thumbnail stand-in.
+        .task(
+            id:
+                "\(assetID ?? "")#\(assetID.flatMap { model.index[$0]?.indexVersion } ?? -1)#\(assetID.flatMap { model.index[$0]?.faceCount } ?? -1)#\(model.isCameraSession ? model.imageRevision : 0)"
+        ) {
             crops = await loadCrops()
         }
     }
@@ -81,7 +84,7 @@ struct FaceStripView: View {
         guard let assetID,
             let store = model.store,
             let faces = try? store.faces(forAsset: assetID), !faces.isEmpty,
-            let item = model.items.first(where: { $0.id == assetID })
+            let item = model.item(withID: assetID)
         else { return [] }
 
         // The face under the AF box — the one the camera focused on — leads
@@ -108,7 +111,7 @@ struct FaceStripView: View {
 
         let width = CGFloat(cgImage.width)
         let height = CGFloat(cgImage.height)
-        return ranked.compactMap { face in
+        return ranked.enumerated().compactMap { offset, face in
             let rect = CGRect(
                 x: face.x * width,
                 y: face.y * height,
@@ -117,10 +120,10 @@ struct FaceStripView: View {
             ).insetBy(dx: -0.1 * face.width * width, dy: -0.1 * face.height * height)
             guard let crop = cgImage.cropping(to: rect.integral) else { return nil }
             return FaceCrop(
-                id: face.id ?? Int64(crops.count),
+                id: face.id ?? -Int64(offset + 1),
                 image: UIImage(cgImage: crop),
                 quality: face.captureQuality,
-                isBlinking: (face.eyesOpen ?? 1) < 0.18,
+                isBlinking: (face.eyesOpen ?? 1) < SignalAnalysis.blinkThreshold,
                 isAFSubject: intersectsAF(face)
             )
         }

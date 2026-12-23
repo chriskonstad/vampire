@@ -10,9 +10,9 @@ import SwiftUI
 /// One-line link + cache + import status, above the verdict counts.
 struct CameraStatusRow: View {
     let camera: CameraSessionModel
-    /// The session's photos — known (and cached) even before the camera
-    /// lists its card, e.g. culling offline after a relaunch.
-    var itemIDs: [String] = []
+    /// Offline session membership before the card lists; O(1) live count when
+    /// connected so 4,000-photo updates never allocate or filter 4,000 IDs.
+    var offlineItems: [CullItem] = []
     /// False while the empty-session panel (with its own Connect) is shown.
     var showsConnect = true
     @State private var showsLog = false
@@ -75,9 +75,11 @@ struct CameraStatusRow: View {
         if showsConnect, !camera.isConnected, !camera.isSearching, let problem = camera.connectProblem {
             return problem
         }
-        let ids = itemIDs.isEmpty ? camera.photos.map(\.indexID) : itemIDs
-        let cached = ids.filter { camera.previewURL(forIndexID: $0) != nil }.count
-        return "\(cached)/\(ids.count) cached for offline culling"
+        if !camera.photos.isEmpty {
+            return "\(camera.cachedCount)/\(camera.photos.count) cached for offline culling"
+        }
+        let cached = camera.cachedCount(among: offlineItems.map(\.id))
+        return "\(cached)/\(offlineItems.count) cached for offline culling"
     }
 
     private var statusColor: Color {
@@ -94,7 +96,7 @@ struct CameraStatusRow: View {
         case .connected(let name): return "Connected to \(name)"
         case .connecting: return "Connecting…"
         default:
-            if camera.photos.isEmpty && itemIDs.isEmpty { return "Not connected" }
+            if camera.photos.isEmpty && offlineItems.isEmpty { return "Not connected" }
             return camera.isReconnecting ? "Offline — reconnecting, culling from cache" : "Offline — culling from cache"
         }
     }

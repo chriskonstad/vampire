@@ -60,6 +60,7 @@ class Card:
         self.root = root
         with open(os.path.join(root, "card.json")) as f:
             self.shots = json.load(f)
+        self.shots.sort(key=lambda s: s["created_ms"])
         for i, shot in enumerate(self.shots):
             shot["cid"] = 0x20001 + i
 

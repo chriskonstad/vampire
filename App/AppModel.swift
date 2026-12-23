@@ -38,6 +38,12 @@ final class AppModel {
     private(set) var order: CullOrder = .empty
     /// `order.flat` as items (the grid's data).
     private(set) var orderedItems: [CullItem] = []
+    /// Bumped only when `order` actually changes — lets GridView skip O(N)
+    /// array equality checks on every progress/badge tick in 4k-photo shoots.
+    private(set) var orderRevision = 0
+    /// Bumped (coalesced) as index records stream in so visible grid cells
+    /// update HUD badges without re-diffing the whole collection.
+    private(set) var indexRevision = 0
     @ObservationIgnored private var itemByID: [String: CullItem] = [:]
     /// Time direction + best-first, remembered across launches.
     var orderSettings: OrderSettings = AppModel.savedOrderSettings {
@@ -75,6 +81,10 @@ final class AppModel {
     let camera = CameraSessionModel.shared
     private var indexer: Indexer?
     private var reclusterTask: Task<Void, Never>?
+    private var burstPersistTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingIndexBatch: [String: AssetIndexRecord] = [:]
+    @ObservationIgnored private var pendingProgress: (done: Int, total: Int)?
+    private var indexFlushTask: Task<Void, Never>?
 
     /// IntentLog is a plain class — SwiftUI can't observe it. Every mutation
     /// goes through refreshVerdictState(), which mirrors the queryable bits
@@ -139,7 +149,7 @@ final class AppModel {
         currentSession = session
         try? store.markSessionOpened(id: session.id)
         let memberIDs = (try? store.assetIDs(inSession: session.id)) ?? []
-        let known = (try? store.allAssets()) ?? []
+        let known = (try? store.assets(ids: memberIDs)) ?? []
         let knownByID = Dictionary(known.map { ($0.assetID, $0) }, uniquingKeysWith: { a, _ in a })
 
         var liveIDs: Set<String>
@@ -151,11 +161,13 @@ final class AppModel {
             result.enumerateObjects { asset, _, _ in fetched.append(CullItem(asset: asset)) }
             items = fetched
             // Assets that vanished from the library since last time (deleted
-            // elsewhere) drop out of the session.
+            // elsewhere) drop out of the session AND its intent journal so
+            // counts and undo never retain ghost decisions.
             liveIDs = Set(fetched.map(\.id))
             let goneIDs = memberIDs.filter { !liveIDs.contains($0) }
             if !goneIDs.isEmpty {
                 try? store.removeAssets(goneIDs, fromSession: session.id)
+                try? store.removeIntents(forAssets: goneIDs, inSession: session.id)
             }
         case .camera:
             // Shots live on the card; the index rows (written when each was
@@ -171,7 +183,8 @@ final class AppModel {
         refreshVerdictState()
 
         index = knownByID.filter { liveIDs.contains($0.key) }
-        recluster()
+        indexRevision += 1
+        recluster(forceOrderRebuild: true)
         switch session.kind {
         case .library: startIndexing()
         case .camera: cameraSessionOpened()
@@ -185,14 +198,23 @@ final class AppModel {
         indexer = nil
         reclusterTask?.cancel()
         reclusterTask = nil
+        burstPersistTask?.cancel()
+        burstPersistTask = nil
+        indexFlushTask?.cancel()
+        indexFlushTask = nil
+        pendingIndexBatch.removeAll()
+        pendingProgress = nil
         currentSession = nil
         items = []
         index = [:]
         burstGroups = []
         order = .empty
         orderedItems = []
+        orderRevision += 1
+        indexRevision += 1
         itemByID = [:]
         intentLog = IntentLog()
+        refreshVerdictState()
         indexingProgress = (0, 0)
         imageManager.stopCachingImagesForAllAssets()
         cameraImages.stopCachingAll()
@@ -242,9 +264,41 @@ final class AppModel {
     private func apply(_ update: IndexUpdate) {
         switch update {
         case .progress(let done, let total):
-            indexingProgress = (done, total)
+            pendingProgress = (done, total)
+            if done >= total || done == 0 {
+                flushIndexUpdates()
+            } else {
+                scheduleIndexFlush()
+            }
         case .indexed(let record, _):
-            index[record.assetID] = record
+            pendingIndexBatch[record.assetID] = record
+            scheduleIndexFlush()
+        }
+    }
+
+    /// Coalesces streaming index updates (~8Hz) so a 4,000-photo pass never
+    /// fires 8,000 back-to-back @Observable dictionary invalidations on main.
+    private func scheduleIndexFlush() {
+        guard indexFlushTask == nil else { return }
+        indexFlushTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard let self, !Task.isCancelled else { return }
+            self.indexFlushTask = nil
+            self.flushIndexUpdates()
+        }
+    }
+
+    private func flushIndexUpdates() {
+        indexFlushTask?.cancel()
+        indexFlushTask = nil
+        if let progress = pendingProgress {
+            pendingProgress = nil
+            if indexingProgress != progress { indexingProgress = progress }
+        }
+        if !pendingIndexBatch.isEmpty {
+            for (id, record) in pendingIndexBatch { index[id] = record }
+            pendingIndexBatch.removeAll(keepingCapacity: true)
+            indexRevision += 1
             scheduleRecluster()
         }
     }
@@ -262,7 +316,7 @@ final class AppModel {
         }
     }
 
-    private func recluster() {
+    private func recluster(forceOrderRebuild: Bool = false) {
         guard let session = currentSession else { return }
         let clusterables = items.compactMap { item -> ClusterableAsset? in
             guard let date = item.creationDate else { return nil }
@@ -277,7 +331,7 @@ final class AppModel {
         // temporal for the pager stacks — visual split/merge would stack
         // photos that aren't bursts (similar shots 30s apart) or break real
         // drives on a scene change, both surprising as navigation.
-        burstGroups = BurstClusterer.cluster(
+        let newGroups = BurstClusterer.cluster(
             clusterables,
             parameters: ClusteringParameters(
                 timeGapThreshold: 1.0,
@@ -286,15 +340,22 @@ final class AppModel {
                 mergeMaxTimeGap: 0
             )
         )
-        rebuildOrder()
+        let groupsChanged = newGroups != burstGroups
+        if groupsChanged { burstGroups = newGroups }
+        rebuildOrder(force: forceOrderRebuild)
 
-        if let store {
+        if groupsChanged, let store {
             var assignments: [String: String?] = [:]
-            for group in burstGroups where group.count > 1 {
-                for id in group.assetIDs { assignments[id] = group.id }
+            assignments.reserveCapacity(items.count)
+            for group in newGroups {
+                let assigned: String? = group.count > 1 ? group.id : nil
+                for id in group.assetIDs { assignments[id] = assigned }
             }
             let sessionID = session.id
-            Task.detached(priority: .utility) {
+            let previous = burstPersistTask
+            burstPersistTask = Task.detached(priority: .utility) {
+                _ = await previous?.value
+                guard !Task.isCancelled else { return }
                 try? store.assignBurstGroups(assignments, inSession: sessionID)
             }
         }
@@ -303,17 +364,22 @@ final class AppModel {
     /// Rebuilds the session's order. `pinning` keeps the frame order of
     /// the burst on screen in the pager (re-ranking it as signals stream in
     /// moved frames under the user mid-scroll); an explicit re-sort doesn't.
-    private func rebuildOrder(pinning: Bool = true) {
+    private func rebuildOrder(pinning: Bool = true, force: Bool = false) {
         itemByID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let bursts = burstGroups.filter { $0.count > 1 }
         var best: [String: String] = [:]
         for burst in bursts { best[burst.id] = bestMemberID(among: burst.assetIDs) }
         let pinned = pinning ? pagerAnchorID.flatMap { order.stack(containing: $0) } : nil
-        order = CullOrder(
+        let newOrder = CullOrder(
             photos: items.map { ($0.id, $0.creationDate) },
             bursts: bursts.map { ($0.id, $0.assetIDs) },
             settings: orderSettings, best: best, pinned: pinned)
-        orderedItems = order.flat.compactMap { itemByID[$0] }
+        if force || newOrder != order {
+            order = newOrder
+            orderedItems = newOrder.flat.compactMap { itemByID[$0] }
+            orderRevision += 1
+            if isCameraSession { camera.setDisplayOrder(newOrder.flat) }
+        }
     }
 
     /// The photo the pager is showing (nil when closed); its burst keeps
@@ -331,25 +397,10 @@ final class AppModel {
 
     func returnToGrid(at photoID: String) { gridReturn = GridReturn(photoID: photoID) }
 
-    /// The burst frame we'd bet on — a hint, never a decision. Ranked:
-    /// nobody mid-blink, most faces, best face quality, aesthetic score.
-    /// Nil on a tie for the top (e.g. no signals yet), so nothing moves.
-    /// Signals stream in from the indexer, so this sharpens as it indexes.
+    /// The burst frame we'd bet on — delegated to pure `SignalAnalysis` so
+    /// unindexed stubs and missed-face shots never outrank group portraits.
     func bestMemberID(among ids: [String]) -> String? {
-        func score(_ id: String) -> (Int, Int, Double, Double) {
-            let record = index[id]
-            return (
-                (record?.closedEyesCount ?? 0) == 0 ? 1 : 0,
-                record?.faceCount ?? 0,
-                record?.bestFaceQuality ?? 0,
-                record?.aestheticScore ?? -1
-            )
-        }
-        let scored = ids.map { ($0, score($0)) }
-        guard let top = scored.max(by: { $0.1 < $1.1 }),
-            scored.filter({ $0.1 == top.1 }).count == 1
-        else { return nil }
-        return top.0
+        SignalAnalysis.bestBurstMemberID(among: ids, index: index)
     }
 
     // MARK: - Culling
@@ -410,17 +461,25 @@ final class AppModel {
             rejects: rejects, keeps: keeps,
             isLibrarySession: session.kind == .library, dryRun: dryRun
         )
-        // Sizes must be read BEFORE the deletion.
-        let rejectBytes = Self.totalResourceBytes(forAssetIDs: rejects)
-        let keepBytes = Self.totalResourceBytes(forAssetIDs: keeps)
+        // Sizes must be read BEFORE the deletion (off-main: 4k PHAssetResource
+        // queries are IPC-heavy and would freeze the UI on @MainActor).
+        let planRejects = plan.rejects
+        let planKeeps = plan.keeps
+        let (rejectBytes, keepBytes) = await Task.detached(priority: .userInitiated) {
+            (
+                Self.totalResourceBytes(forAssetIDs: planRejects),
+                Self.totalResourceBytes(forAssetIDs: planKeeps)
+            )
+        }.value
 
         let summary = try await ApplyEngine().apply(plan: plan)
-        if !dryRun {
-            // Applied decisions now live in the Photos library; the rejects
-            // are gone from it, so drop them from the session and index too.
-            try? store?.clearIntentLog(forSession: session.id)
-            try? store?.removeAssets(rejects, fromSession: session.id)
-            try? store?.deleteAssets(ids: rejects)
+        if plan.mutatesLibrary {
+            // Only the deleted rejects leave the session and journal — keeps
+            // and maybes are not stored in Photos, so wiping the whole
+            // journal would erase the user's remaining decisions.
+            try? store?.removeIntents(forAssets: plan.rejects, inSession: session.id)
+            try? store?.removeAssets(plan.rejects, fromSession: session.id)
+            try? store?.deleteAssets(ids: plan.rejects)
             openSession(session)
         }
         return ApplyResult(
@@ -434,7 +493,7 @@ final class AppModel {
 
     /// Sum of original-resource sizes. PHAssetResource has no public size
     /// accessor; the well-known "fileSize" key works — degrade to nil if not.
-    private static func totalResourceBytes(forAssetIDs ids: [String]) -> Int64? {
+    nonisolated private static func totalResourceBytes(forAssetIDs ids: [String]) -> Int64? {
         guard !ids.isEmpty else { return 0 }
         let result = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
         var total: Int64 = 0
@@ -468,6 +527,7 @@ final class AppModel {
 
     private func cameraSessionOpened() {
         camera.autoConnects = true
+        camera.setDisplayOrder(order.flat)
         if camera.isConnected {
             cameraListed(camera.photos)  // already connected: adopt the card now
         } else if camera.phase != .connecting {
@@ -484,6 +544,7 @@ final class AppModel {
     }
 
     private func wireCamera() {
+        camera.indexStore = store
         camera.onPhotosListed = { [weak self] photos in self?.cameraListed(photos) }
         camera.onFrameCached = { [weak self] photo, record, faces in
             self?.cameraFrameCached(photo, record: record, faces: faces)
@@ -531,29 +592,39 @@ final class AppModel {
         let fresh = photos.filter { !known.contains($0.indexID) }
         if !fresh.isEmpty {
             try? store.addAssets(fresh.map(\.indexID), toSession: session.id)
+            var stubs: [AssetIndexRecord] = []
+            stubs.reserveCapacity(fresh.count)
             for photo in fresh where index[photo.indexID] == nil {
                 let stub = AssetIndexRecord(
                     assetID: photo.indexID, creationDate: photo.capturedAt,
                     pixelWidth: photo.pixelWidth, pixelHeight: photo.pixelHeight,
                     isRAW: photo.isRAW)
-                try? store.upsert(stub)
+                stubs.append(stub)
                 index[photo.indexID] = stub
+            }
+            if !stubs.isEmpty {
+                try? store.upsert(stubs)  // single SQLite transaction for 4k-shot cards
             }
             items += fresh.map { CullItem(cameraID: $0.indexID, creationDate: $0.capturedAt) }
             items.sort { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
         }
         guard !fresh.isEmpty || !gone.isEmpty else { return }
-        recluster()
+        recluster(forceOrderRebuild: true)
         refreshSessionList()
     }
 
     private func cameraFrameCached(_ photo: CameraPhoto, record: AssetIndexRecord?, faces: [FaceRecord]) {
-        if isCameraSession { indexingProgress = (camera.cachedCount, camera.photos.count) }
-        guard let record, let store else { return }
-        try? store.upsert(record)
-        try? store.replaceFaces(faces, forAsset: record.assetID)
+        if isCameraSession {
+            pendingProgress = (camera.cachedCount, camera.photos.count)
+            if camera.cachedCount >= camera.photos.count {
+                flushIndexUpdates()
+            } else {
+                scheduleIndexFlush()
+            }
+        }
+        guard let record else { return }
         guard isCameraSession else { return }
-        index[record.assetID] = record
-        scheduleRecluster()
+        pendingIndexBatch[record.assetID] = record
+        scheduleIndexFlush()
     }
 }

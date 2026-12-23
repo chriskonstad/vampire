@@ -358,6 +358,52 @@ class FakeCameraHandshakeTest(unittest.TestCase):
             with open(card_json, "w") as f:
                 f.write(original)
 
+    def test_multipage_cursor_listing_for_large_cards(self):
+        # Large cards (>100 shots) paginate 0x923C by last created_ms cursor,
+        # even if card.json entries were written out of chronological order.
+        card_json = os.path.join(self.card.root, "card.json")
+        with open(card_json) as f:
+            original = f.read()
+        try:
+            template = self.card.shots[0]
+            large = [
+                dict(
+                    template,
+                    name=f"DSC{10000 + i:05d}.ARW",
+                    created_ms=1_700_000_000_000 + i * 100,
+                )
+                for i in reversed(range(245))
+            ]
+            with open(card_json, "w") as f:
+                json.dump(large, f)
+            conn, event = self.card.command_channel()
+            try:
+                cursor = 0
+                total = 0
+                pages = 0
+                while True:
+                    rc, listing = self.card.command(
+                        conn,
+                        GET_CONTENTS_INFO_LIST,
+                        (cursor & 0xFFFF_FFFF, cursor >> 32, 100, 1, 0),
+                    )
+                    self.assertEqual(rc, OK)
+                    (count,) = struct.unpack("<I", listing[0x90:0x90 + 4])
+                    total += count
+                    pages += 1
+                    if count < 100:
+                        break
+                    # Advance cursor by 100 shots * 100ms
+                    cursor = 1_700_000_000_000 + (total - 1) * 100
+                self.assertEqual(pages, 3)
+                self.assertEqual(total, 245)
+            finally:
+                conn.close()
+                event.close()
+        finally:
+            with open(card_json, "w") as f:
+                f.write(original)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
