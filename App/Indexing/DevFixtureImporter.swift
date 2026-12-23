@@ -6,7 +6,7 @@
     /// exercised in the simulator, where `simctl addmedia` refuses RAW files.
     ///
     /// Workflow (see README):
-    ///   cp fixtures/*.ARW "$(xcrun simctl get_app_container booted app.vampire.Vampire data)/Documents/"
+    ///   cp fixtures/*.ARW "$(xcrun simctl get_app_container booted com.chriskonstad.vampire data)/Documents/"
     ///   relaunch the app → files import → moved to Documents/imported/.
     ///
     /// Compiled out of release builds entirely.

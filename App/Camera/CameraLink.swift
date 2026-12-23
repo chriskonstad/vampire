@@ -132,7 +132,7 @@ final class CameraLink {
 
     // MARK: - AccessorySetupKit
 
-    private func activatedSession() async -> ASAccessorySession {
+    private func activatedSession() async -> ASAccessorySession? {
         if let session, isActivated { return session }
         let session = self.session ?? ASAccessorySession()
         if self.session == nil {
@@ -142,11 +142,15 @@ final class CameraLink {
             }
         }
         await withCheckedContinuation { activation.append($0) }
-        return session
+        return isActivated ? self.session : nil
     }
 
     private func presentPicker() async {
-        let session = await activatedSession()
+        guard let session = await activatedSession() else {
+            if state == .picking { state = .idle }
+            resolve(false)
+            return
+        }
         // Already registered from an earlier pick: use it, no picker (and
         // no removal — each removal is a system confirmation).
         if let known = session.accessories.first(where: { ($0.ssid).map(Self.isSonyCamera(ssid:)) ?? false }),
@@ -195,7 +199,9 @@ final class CameraLink {
             for continuation in activation { continuation.resume() }
             activation.removeAll()
         case .accessoryAdded, .accessoryChanged:
-            guard let accessory = event.accessory, let ssid = accessory.ssid else { return }
+            guard state == .picking,
+                let accessory = event.accessory, let ssid = accessory.ssid
+            else { return }
             guard Self.isSonyCamera(ssid: ssid) else {
                 log("picked \(ssid) — not a Sony camera, ignoring")
                 session?.removeAccessory(accessory) { _ in }
@@ -214,6 +220,9 @@ final class CameraLink {
         case .invalidated:
             session = nil
             isActivated = false
+            let waiters = activation
+            activation.removeAll()
+            for continuation in waiters { continuation.resume() }
             if state == .picking {
                 state = .idle
                 resolve(false)

@@ -17,8 +17,8 @@ final class Indexer: @unchecked Sendable {
     private var cancelled = false
     private let lock = NSLock()
 
-    /// Sized for I/O-bound work without flooding photolibraryd.
-    private let maxConcurrent = 4
+    /// Sized for I/O + Vision throughput without flooding photolibraryd.
+    private let maxConcurrent = 6
     /// Vision target size; quality/print results are stable at ~1024px.
     private static let analysisSize = CGSize(width: 1024, height: 1024)
 
@@ -69,16 +69,16 @@ final class Indexer: @unchecked Sendable {
         let assetID = asset.localIdentifier
         let isRAW = AssetHeadReader.rawResource(for: asset) != nil
 
-        // 1. Head-of-file metadata: AF point, camera model, camera faces.
-        //    RAW heads and EXIF JPEGs both parse (Sony ARW, Fuji RAF/JPEG).
-        let headMetadata = await AssetHeadReader.readMetadata(for: asset)
+        // 1 & 2. Stream the head-of-file metadata and decode the ~1024px
+        //        embedded preview concurrently so disk/IPC I/O overlaps.
+        async let headTask = AssetHeadReader.readMetadata(for: asset)
+        async let previewTask = requestPreview(for: asset)
+        let (headMetadata, previewImage) = await (headTask, previewTask)
 
-        // 2. Vision on the embedded ~1024px preview — no RAW decode. The
-        //    UIImage's orientation MUST travel with the CGImage: portrait
-        //    shots store their bitmap sideways, and face detection misses
-        //    most 90°-rotated faces if Vision is told the image is upright.
+        guard !isCancelled else { return }
+
         var analysis: VisionAnalysis?
-        if let image = await requestPreview(for: asset), let cgImage = image.cgImage {
+        if let image = previewImage, let cgImage = image.cgImage {
             analysis = VisionAnalyzer.analyze(
                 cgImage: cgImage,
                 assetID: assetID,
@@ -168,9 +168,12 @@ final class Indexer: @unchecked Sendable {
                 options: options
             ) { image, info in
                 let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                guard !degraded else { return }
+                let failed =
+                    info?[PHImageErrorKey] != nil
+                    || ((info?[PHImageCancelledKey] as? Bool) ?? false)
+                guard !degraded || failed else { return }
                 guard resumed.tryFinish() else { return }
-                continuation.resume(returning: image)
+                continuation.resume(returning: failed ? nil : image)
             }
         }
     }

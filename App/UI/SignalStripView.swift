@@ -153,11 +153,16 @@ struct RatingExplainerView: View {
         }
 
         if let clipped = record.clippedHighlights {
+            var hadClipping = false
             if clipped > 0.03 {
                 result.append(Finding(positive: false, text: "\(Int(clipped * 100))% of the frame is blown highlights"))
-            } else if let crushed = record.crushedShadows, crushed > 0.12 {
+                hadClipping = true
+            }
+            if let crushed = record.crushedShadows, crushed > 0.12 {
                 result.append(Finding(positive: false, text: "\(Int(crushed * 100))% of the frame is crushed shadows"))
-            } else {
+                hadClipping = true
+            }
+            if !hadClipping {
                 result.append(Finding(positive: true, text: "Exposure intact — no clipping"))
             }
         }

@@ -139,31 +139,32 @@ final class RealFixtureTests: XCTestCase {
             ))?.filter { Self.fixtureExtensions.contains($0.pathExtension.lowercased()) } ?? []
         guard try Self.requireFixturesOrSkip(fixtures, skipMessage: "no camera fixtures") else { return }
 
-        let chunkSize = 64 * 1024  // PHAssetResourceManager delivers chunks of this order
-        for url in fixtures {
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
+        for chunkSize in [1024, 64 * 1024] {
+            for url in fixtures {
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
 
-            let session = HeadParseSession()
-            var outcome: HeadParseSession.Step = .needMoreData
-            while case .needMoreData = outcome {
-                guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else {
-                    return XCTFail("\(url.lastPathComponent): file ended before parse settled")
+                let session = HeadParseSession()
+                var outcome: HeadParseSession.Step = .needMoreData
+                while case .needMoreData = outcome {
+                    guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else {
+                        return XCTFail("\(url.lastPathComponent) (\(chunkSize)B): file ended before parse settled")
+                    }
+                    outcome = session.ingest(chunk)
                 }
-                outcome = session.ingest(chunk)
-            }
 
-            guard case .done(let metadata) = outcome else {
-                return XCTFail("\(url.lastPathComponent): streaming parse failed: \(outcome)")
+                guard case .done(let metadata) = outcome else {
+                    return XCTFail("\(url.lastPathComponent) (\(chunkSize)B): streaming parse failed: \(outcome)")
+                }
+                XCTAssertNotNil(metadata.makerNote, "\(url.lastPathComponent) (\(chunkSize)B)")
+                // The whole point of the streamed read: we stopped near the head,
+                // nowhere near the full 60-130MB file.
+                XCTAssertLessThanOrEqual(
+                    session.bytesIngested,
+                    ARWHeadParser.recommendedHeadLength,
+                    "\(url.lastPathComponent): read \(session.bytesIngested) bytes"
+                )
             }
-            XCTAssertNotNil(metadata.makerNote, url.lastPathComponent)
-            // The whole point of the streamed read: we stopped near the head,
-            // nowhere near the full 60-130MB file.
-            XCTAssertLessThanOrEqual(
-                session.bytesIngested,
-                ARWHeadParser.recommendedHeadLength,
-                "\(url.lastPathComponent): read \(session.bytesIngested) bytes"
-            )
         }
     }
 }

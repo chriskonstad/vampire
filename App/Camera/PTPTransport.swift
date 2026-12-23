@@ -68,6 +68,15 @@ actor PTPTransport {
     // MARK: - Connect
 
     func connect(hostName: String = "Vampire") async throws -> PTPHandshake.CommandAck {
+        do {
+            return try await performHandshake(hostName: hostName)
+        } catch {
+            await close()
+            throw error
+        }
+    }
+
+    private func performHandshake(hostName: String) async throws -> PTPHandshake.CommandAck {
         log("TCP → \(host):\(port) (command)")
         let command = Channel(try await open())
         self.command = command
@@ -173,11 +182,14 @@ actor PTPTransport {
             case .startData, .data, .endData:
                 _ = try assembler.accept(packet)
             case .operationResponse:
-                let code =
-                    packet.payload.count >= 2
-                    ? UInt16(packet.payload[packet.payload.startIndex])
-                        | UInt16(packet.payload[packet.payload.startIndex + 1]) << 8
-                    : 0
+                let response = try PTPOperationResponse(from: packet.payload)
+                guard response.transactionID == tid else { continue }
+                let code = response.code
+                if assembler.isComplete, assembler.isShort {
+                    log(
+                        "\(operation) short transfer: \(assembler.data.count)/\(assembler.expectedLength ?? 0)B")
+                    return (PTPResponse.incompleteTransfer.rawValue, nil)
+                }
                 let data = assembler.isComplete ? assembler.data : nil
                 if code != PTPResponse.ok.rawValue || operation != .getObjectInfo {
                     log(

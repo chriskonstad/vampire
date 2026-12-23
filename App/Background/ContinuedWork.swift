@@ -84,7 +84,11 @@ final class ContinuedWork {
     private func startFallback(_ reason: String) {
         log.info("continued processing unavailable (\(reason, privacy: .public)); using background task")
         fallback = UIApplication.shared.beginBackgroundTask(withName: "camera-import") { [weak self] in
-            Task { @MainActor in self?.endFallback() }
+            Task { @MainActor in
+                guard let self, !self.finished else { return }
+                self.onExpire()
+                self.finish(success: false)
+            }
         }
     }
 

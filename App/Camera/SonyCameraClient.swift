@@ -16,8 +16,9 @@ actor SonyCameraClient {
     private let log: PTPTransport.Log
     private(set) var cameraName: String = ""
     private(set) var deviceInfo: PTPDeviceInfo?
-    /// Enough head to read EXIF + Sony MakerNotes (AF point, faces).
-    private let headProbeBytes: UInt32 = 256 * 1024
+    /// Initial head probe (64KB covers A7RV EXIF + MakerNotes at ~44KB, 4×
+    /// smaller over Wi-Fi than 256KB); grows on `.truncated` up to 1MiB.
+    private let initialHeadBytes: UInt64 = 64 * 1024
     private let downloadChunk: UInt32 = 4 * 1024 * 1024
 
     init(
@@ -120,9 +121,35 @@ actor SonyCameraClient {
     /// indexed in an earlier run (only the pixels need re-fetching).
     func cullPreview(for photo: CameraPhoto, includeHead: Bool = true) async throws -> CullPreview {
         let screennail = try await compressed(photo, type: 2)
-        guard includeHead else { return CullPreview(image: screennail, metadata: nil) }
-        let head = try? await read(photo, offset: 0, size: UInt32(min(UInt64(headProbeBytes), photo.sizeBytes)))
-        let metadata = head.flatMap { try? CameraHeadParser.parse(head: $0) }
+        guard includeHead, photo.sizeBytes > 0 else {
+            return CullPreview(image: screennail, metadata: nil)
+        }
+        let cap = min(UInt64(ARWHeadParser.recommendedHeadLength), photo.sizeBytes)
+        var head = Data()
+        var target = min(initialHeadBytes, cap)
+        var metadata: ARWMetadata?
+        while UInt64(head.count) < target {
+            let chunk: Data
+            do {
+                chunk = try await read(
+                    photo, offset: UInt64(head.count), size: UInt32(target - UInt64(head.count)))
+            } catch let error as PTPTransport.TransportError where !error.isConnectionLoss {
+                break  // camera refused partial read on this format; keep the screennail
+            }
+            guard !chunk.isEmpty else { break }
+            head.append(chunk)
+            do {
+                metadata = try CameraHeadParser.parse(head: head)
+                break
+            } catch ARWParseError.truncated(let needed) {
+                let grown = max(UInt64(needed), UInt64(head.count) * 2)
+                let next = min(grown, cap)
+                guard next > UInt64(head.count) else { break }
+                target = next
+            } catch {
+                break  // non-EXIF or unrecognized vendor
+            }
+        }
         return CullPreview(image: screennail, metadata: metadata)
     }
 

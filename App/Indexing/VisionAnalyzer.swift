@@ -43,20 +43,43 @@ enum VisionAnalyzer {
         let horizonRequest = VNDetectHorizonRequest()
         let saliencyRequest = VNGenerateAttentionBasedSaliencyImageRequest()
 
+        let allRequests: [VNRequest] = [
+            qualityRequest, faceRequest, landmarksRequest,
+            printRequest, aestheticsRequest, horizonRequest, saliencyRequest,
+        ]
         var failures: [String] = []
-        func perform(_ request: VNRequest, _ name: String) {
-            do { try handler.perform([request]) } catch { failures.append("\(name): \(error.localizedDescription)") }
+        do {
+            // Single shared pass on device: reuses Vision's image pyramid and
+            // neural scheduling across all seven requests.
+            try handler.perform(allRequests)
+        } catch {
+            // Simulator (no Neural Engine) or partial model failure: isolate
+            // each request so supported ones still succeed.
+            for (request, name) in [
+                (qualityRequest as VNRequest, "quality"),
+                (faceRequest, "faces"),
+                (landmarksRequest, "landmarks"),
+                (printRequest, "print"),
+                (aestheticsRequest, "aesthetics"),
+                (horizonRequest, "horizon"),
+                (saliencyRequest, "saliency"),
+            ] {
+                do { try handler.perform([request]) } catch {
+                    failures.append("\(name): \(error.localizedDescription)")
+                }
+            }
         }
-        perform(qualityRequest, "quality")
-        perform(faceRequest, "faces")
-        perform(landmarksRequest, "landmarks")
-        perform(printRequest, "print")
-        perform(aestheticsRequest, "aesthetics")
-        perform(horizonRequest, "horizon")
-        perform(saliencyRequest, "saliency")
         if !failures.isEmpty {
             log.error("Vision partial failure for \(assetID): \(failures.joined(separator: " | "))")
         }
+
+        let swapsAxes: Bool =
+            switch orientation {
+            case .left, .right, .leftMirrored, .rightMirrored: true
+            default: false
+            }
+        let orientedWidth = Double(swapsAxes ? cgImage.height : cgImage.width)
+        let orientedHeight = Double(swapsAxes ? cgImage.width : cgImage.height)
 
         // Union of the rects + quality requests (quality only processes a few
         // prominent faces; preferring it alone dropped crowds), then eye
@@ -74,7 +97,11 @@ enum VisionAnalyzer {
             }
         }
         for observation in landmarksRequest.results ?? [] {
-            let openness = eyeOpenness(of: observation)
+            let openness = eyeOpenness(
+                of: observation,
+                orientedWidth: orientedWidth,
+                orientedHeight: orientedHeight
+            )
             if let index = bestMatch(for: observation.boundingBox, in: merged) {
                 merged[index].eyesOpen = openness
             } else {
@@ -136,28 +163,22 @@ enum VisionAnalyzer {
 
     // MARK: - Eyes
 
-    /// Eye-openness 0...1 from the eye landmark outlines: aspect ratio of
-    /// each eye's point cloud (height/width), min of the two eyes, mapped so
-    /// ~0.12 (shut) → 0 and ~0.30 (wide open) → 1.
-    private static func eyeOpenness(of face: VNFaceObservation) -> Double? {
+    /// Eye-openness 0...1 from the eye landmark outlines, delegated to
+    /// `SignalAnalysis.eyeOpenness` (rotation-invariant perpendicular lid
+    /// opening over corner-to-corner span).
+    private static func eyeOpenness(
+        of face: VNFaceObservation,
+        orientedWidth: Double,
+        orientedHeight: Double
+    ) -> Double? {
         guard let landmarks = face.landmarks else { return nil }
-        let ratios = [landmarks.leftEye, landmarks.rightEye]
+        let facePixelWidth = Double(face.boundingBox.width) * orientedWidth
+        let facePixelHeight = Double(face.boundingBox.height) * orientedHeight
+        let boxAspect = facePixelHeight > 0 ? max(facePixelWidth / facePixelHeight, 0.1) : 1.0
+        let scores = [landmarks.leftEye, landmarks.rightEye]
             .compactMap { $0 }
-            .compactMap { aspectRatio(of: $0) }
-        guard !ratios.isEmpty else { return nil }
-        let ear = ratios.min()!
-        return min(1, max(0, (ear - 0.12) / 0.18))
-    }
-
-    private static func aspectRatio(of region: VNFaceLandmarkRegion2D) -> Double? {
-        let points = region.normalizedPoints
-        guard points.count >= 4 else { return nil }
-        let xs = points.map(\.x)
-        let ys = points.map(\.y)
-        let width = Double(xs.max()! - xs.min()!)
-        let height = Double(ys.max()! - ys.min()!)
-        guard width > 0 else { return nil }
-        return height / width
+            .compactMap { SignalAnalysis.eyeOpenness(of: $0.normalizedPoints, boxAspectRatio: boxAspect) }
+        return scores.min()
     }
 
     // MARK: - Exposure

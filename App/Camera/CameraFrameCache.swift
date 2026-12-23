@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import PTP
 import SonyMakerNotes
 import UIKit
@@ -18,7 +19,6 @@ final class CameraFrameCache: Sendable {
     private init() {
         directory = URL.cachesDirectory.appendingPathComponent("camera-cache", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        // The old per-launch cache lived in tmp; drop it.
         try? FileManager.default.removeItem(
             at: FileManager.default.temporaryDirectory
                 .appendingPathComponent("camera-cache", isDirectory: true))
@@ -36,12 +36,12 @@ final class CameraFrameCache: Sendable {
         directory.appendingPathComponent(fileStem(forIndexID: id) + ".thumb.jpg")
     }
 
-    /// Grid-size copy of the preview, made once on first grid display.
     func gridURL(forIndexID id: String) -> URL {
         directory.appendingPathComponent(fileStem(forIndexID: id) + ".grid.jpg")
     }
 
     static let gridPixelSize: CGFloat = 600
+    private static let maxStoredPreviewSide = 2048
 
     /// What's on disk, as index IDs — read once at launch so lookups never
     /// touch the file system on the main thread.
@@ -71,39 +71,60 @@ final class CameraFrameCache: Sendable {
         let faces: [FaceRecord]
     }
 
-    /// Bakes the screennail upright to disk and — unless already indexed —
-    /// runs the same extraction as the library indexer: Vision on the
-    /// 1616px preview (faces/eyes, quality, feature print, aesthetics,
-    /// horizon, saliency, exposure) plus EXIF/MakerNotes from the RAW head
-    /// (model, orientation, AF point + frame). Off the main actor.
+    /// Writes the screennail upright to disk (zero re-encode when already
+    /// upright and ≤2048px; ImageIO-downsampled otherwise so 61MP JPEGs never
+    /// allocate full bitmaps) and — unless already indexed — runs Vision +
+    /// MakerNotes extraction identical to the library indexer.
     func process(
         _ photo: CameraPhoto, screennail: Data, metadata: ARWMetadata?,
         analyze: Bool
     ) throws -> Processed {
-        guard let decoded = UIImage(data: screennail) else { throw CocoaError(.fileReadCorruptFile) }
-        let upright = UIGraphicsImageRenderer(
-            size: decoded.size,
-            format: {
-                let f = UIGraphicsImageRendererFormat()
-                f.scale = 1
-                return f
-            }()
-        ).image { _ in decoded.draw(at: .zero) }
+        guard
+            let source = CGImageSourceCreateWithData(
+                screennail as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+            CGImageSourceGetCount(source) > 0
+        else { throw CocoaError(.fileReadCorruptFile) }
+
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let nailOrientation = (props?[kCGImagePropertyOrientation] as? Int) ?? 1
+        let nailWidth = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let nailHeight = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+
         let url = previewURL(for: photo)
-        try upright.jpegData(compressionQuality: 0.9)?.write(to: url)
+        if nailOrientation == 1, max(nailWidth, nailHeight) <= Self.maxStoredPreviewSide, nailWidth > 0 {
+            try screennail.write(to: url, options: .atomic)
+        } else {
+            guard
+                let upright = Downsampler.downsample(
+                    data: screennail, maxPixelSize: CGFloat(Self.maxStoredPreviewSide)),
+                let jpeg = upright.jpegData(compressionQuality: 0.9)
+            else { throw CocoaError(.fileReadCorruptFile) }
+            try jpeg.write(to: url, options: .atomic)
+        }
         guard analyze else { return Processed(previewURL: url, record: nil, faces: []) }
 
-        // AF lives in sensor space: map by the RAW's orientation (the
-        // preview's own EXIF agrees on the A7RV and is the fallback).
-        let orientation = metadata?.orientation ?? exif(decoded.imageOrientation)
+        let orientation = metadata?.orientation ?? nailOrientation
         let rotated = orientation == 6 || orientation == 8
-
-        let analysis = upright.cgImage.map { VisionAnalyzer.analyze(cgImage: $0, assetID: photo.indexID) }
-        let faces = analysis?.faces ?? []
+        let analysis = Downsampler.downsample(data: screennail, maxPixelSize: 1024)?.cgImage.map {
+            VisionAnalyzer.analyze(cgImage: $0, assetID: photo.indexID)
+        }
+        var faces = analysis?.faces ?? []
+        for sensorRect in metadata?.cameraFaces ?? [] {
+            let rect = DisplayOrientation.rect(sensorRect, exif: orientation)
+            let box = CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+            let overlaps = faces.contains {
+                VisionAnalyzer.overlapRatio(
+                    CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height), box) > 0.3
+            }
+            if !overlaps {
+                faces.append(
+                    FaceRecord(
+                        assetID: photo.indexID, x: rect.x, y: rect.y,
+                        width: rect.width, height: rect.height, captureQuality: nil))
+            }
+        }
         var record = AssetIndexRecord(
             assetID: photo.indexID,
-            // Sony's card listing has millisecond capture times — EXIF only
-            // has seconds, too coarse for <1s burst chains.
             creationDate: photo.capturedAt,
             pixelWidth: rotated ? photo.pixelHeight : photo.pixelWidth,
             pixelHeight: rotated ? photo.pixelWidth : photo.pixelHeight,
@@ -125,14 +146,5 @@ final class CameraFrameCache: Sendable {
         record.meanLuma = analysis?.meanLuma
         record.closedEyesCount = analysis?.closedEyesCount
         return Processed(previewURL: url, record: record, faces: faces)
-    }
-
-    private func exif(_ orientation: UIImage.Orientation) -> Int {
-        switch orientation {
-        case .down: 3
-        case .right: 6
-        case .left: 8
-        default: 1
-        }
     }
 }

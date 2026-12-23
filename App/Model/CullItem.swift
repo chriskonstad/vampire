@@ -90,7 +90,9 @@ final class LibraryImageProvider: CullImageProvider {
         imageManager.requestImage(
             for: asset, targetSize: targetSize, contentMode: .aspectFill,
             options: options
-        ) { image, _ in handler(image) }
+        ) { image, _ in
+            Self.deliverOnMain { handler(image) }
+        }
     }
 
     func requestPreview(
@@ -111,9 +113,21 @@ final class LibraryImageProvider: CullImageProvider {
             options: options
         ) { image, info in
             let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-            handler(image, !degraded)
+            let failed =
+                info?[PHImageErrorKey] != nil
+                || ((info?[PHImageCancelledKey] as? Bool) ?? false)
+            let isFinal = !degraded || failed
+            Self.deliverOnMain { handler(failed ? nil : image, isFinal) }
         }
         return { manager.cancelImageRequest(requestID) }
+    }
+
+    nonisolated private static func deliverOnMain(_ work: @escaping @MainActor () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(work)
+        } else {
+            Task { @MainActor in work() }
+        }
     }
 
     func startCaching(_ items: [CullItem], targetSize: CGSize) {
@@ -144,10 +158,19 @@ final class LibraryImageProvider: CullImageProvider {
 /// an image already loading share that load.
 @MainActor
 final class CameraImageProvider: CullImageProvider {
+    private final class SizedImage {
+        let image: UIImage
+        let requestedMaxSide: CGFloat
+        init(image: UIImage, requestedMaxSide: CGFloat) {
+            self.image = image
+            self.requestedMaxSide = requestedMaxSide
+        }
+    }
+
     private let camera: CameraSessionModel
-    private let decoded = NSCache<NSString, UIImage>()
+    private let decoded = NSCache<NSString, SizedImage>()
     private let thumbs = NSCache<NSString, UIImage>()
-    private var previewWaiters: [String: [(UIImage?, Bool) -> Void]] = [:]
+    private var previewWaiters: [String: (maxSide: CGFloat, handlers: [(UIImage?, Bool) -> Void])] = [:]
     private var thumbWaiters: [String: [(UIImage?) -> Void]] = [:]
     /// Grid loads, newest first: while skimming, the cells on screen now
     /// matter, not the hundreds scrolled past.
@@ -157,7 +180,7 @@ final class CameraImageProvider: CullImageProvider {
     init(camera: CameraSessionModel) {
         self.camera = camera
         decoded.countLimit = 16
-        thumbs.countLimit = 800
+        thumbs.countLimit = 1200
     }
 
     func requestThumbnail(for item: CullItem, targetSize: CGSize, _ handler: @escaping (UIImage?) -> Void) {
@@ -202,7 +225,7 @@ final class CameraImageProvider: CullImageProvider {
     }
 
     private func pumpThumbs() {
-        while thumbsRunning < 3, let next = thumbQueue.popLast() {
+        while thumbsRunning < 4, let next = thumbQueue.popLast() {
             thumbsRunning += 1
             Task {
                 let image = await Task.detached(priority: .utility, operation: next.work).value
@@ -223,23 +246,40 @@ final class CameraImageProvider: CullImageProvider {
         _ handler: @escaping (UIImage?, Bool) -> Void
     ) -> (() -> Void)? {
         let key = item.id
-        if let image = decoded.object(forKey: key as NSString) {
-            handler(image, true)
+        let side = max(targetSize.width, targetSize.height)
+        if let cached = decoded.object(forKey: key as NSString), cached.requestedMaxSide >= side {
+            handler(cached.image, true)
             return nil
         }
         guard let url = camera.previewURL(forIndexID: key) else {
-            // Not cached yet: show the tiny thumbnail meanwhile (the pager
-            // has already asked the prefetcher for its window) and let the
-            // revision bump re-request.
-            handler(camera.memoryThumbnail(forIndexID: key) ?? thumbs.object(forKey: key as NSString), true)
+            // Not cached yet: show an in-memory thumbnail immediately, or
+            // decode an on-disk Sony thumbnail off-main so relaunched sessions
+            // never sit blank while waiting for Wi-Fi.
+            if let standIn = camera.memoryThumbnail(forIndexID: key) ?? thumbs.object(forKey: key as NSString) {
+                handler(standIn, true)
+                return nil
+            }
+            guard camera.hasThumbnail(forIndexID: key) else {
+                handler(nil, true)
+                return nil
+            }
+            let thumbURL = CameraFrameCache.shared.thumbnailURL(forIndexID: key)
+            Task {
+                let standIn = await Task.detached(priority: .userInitiated) {
+                    Downsampler.decode(url: thumbURL, maxPixelSize: 400)
+                }.value
+                handler(standIn, true)
+            }
             return nil
         }
-        if previewWaiters[key] != nil {
-            previewWaiters[key]!.append(handler)
+        if var existing = previewWaiters[key], existing.maxSide >= side {
+            existing.handlers.append(handler)
+            previewWaiters[key] = existing
             return nil
         }
-        previewWaiters[key] = [handler]
-        let side = max(targetSize.width, targetSize.height)
+        var handlers = previewWaiters[key]?.handlers ?? []
+        handlers.append(handler)
+        previewWaiters[key] = (side, handlers)
         Task {
             // Fully decoded off the main thread (a lazily decoded UIImage
             // would decode on first draw — on the main thread, mid-swipe).
@@ -247,11 +287,14 @@ final class CameraImageProvider: CullImageProvider {
                 Downsampler.decode(url: url, maxPixelSize: side)
             }.value
             if let image {
-                decoded.setObject(image, forKey: key as NSString)
+                decoded.setObject(SizedImage(image: image, requestedMaxSide: side), forKey: key as NSString)
             } else {
                 camera.previewMissing(indexID: key)  // purged by iOS: re-fetch
             }
-            for waiter in previewWaiters.removeValue(forKey: key) ?? [] { waiter(image, true) }
+            if let current = previewWaiters[key], current.maxSide == side {
+                previewWaiters[key] = nil
+                for waiter in current.handlers { waiter(image, true) }
+            }
         }
         return nil
     }
