@@ -16,23 +16,24 @@ public struct PTPDataPhaseAssembler {
 
     public enum Step: Equatable { case accepted, completed, ignored }
 
-    /// Feed one parsed PTP/IP packet. Non-data packets for this phase are
-    /// ignored (returns `.ignored`); EndData flips `isComplete`.
+    /// Feed one parsed PTP/IP packet. Non-data packets or packets belonging to
+    /// another transaction are ignored (returns `.ignored`); EndData flips
+    /// `isComplete`.
     public mutating func accept(_ packet: PTPIPPacket) throws -> Step {
         switch packet.type {
         case .startData:
             var r = PTPReader(packet.payload)
-            _ = try r.u32()  // transactionID
+            guard try r.u32() == transactionID else { return .ignored }
             expectedLength = try r.u64()
             return .accepted
         case .data:
             var r = PTPReader(packet.payload)
-            _ = try r.u32()
+            guard try r.u32() == transactionID else { return .ignored }
             data.append(try r.bytes(r.remaining))
             return .accepted
         case .endData:
             var r = PTPReader(packet.payload)
-            _ = try r.u32()
+            guard try r.u32() == transactionID else { return .ignored }
             data.append(try r.bytes(r.remaining))
             isComplete = true
             return .completed
@@ -42,9 +43,10 @@ public struct PTPDataPhaseAssembler {
     }
 
     /// True when the camera delivered fewer bytes than it promised — a partial
-    /// transfer the caller should treat as a failure.
+    /// transfer the caller should treat as a failure. `UInt64.max` is the
+    /// PTP/IP unknown-length sentinel and is not considered short.
     public var isShort: Bool {
-        guard isComplete, let expected = expectedLength else { return false }
+        guard isComplete, let expected = expectedLength, expected != .max else { return false }
         return UInt64(data.count) < expected
     }
 }

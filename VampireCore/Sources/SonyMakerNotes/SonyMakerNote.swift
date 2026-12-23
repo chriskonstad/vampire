@@ -102,7 +102,7 @@ enum SonyMakerNote {
         let header = try reader.bytes(at: makerNoteOffset, count: headerLength)
         if signatures.contains(where: { header == $0 || header.starts(with: $0.prefix(9)) }) {
             ifdOffset = makerNoteOffset + headerLength
-        } else if looksLikeBareIFD(in: reader, at: makerNoteOffset) {
+        } else if try looksLikeBareIFD(in: reader, at: makerNoteOffset, byteCount: byteCount) {
             // A7RV-generation bodies write no signature at all: the maker note
             // is a bare IFD from byte 0, value pointers still TIFF-base-
             // relative. Validated against fixtures/DSC04319.ARW (ILCE-7RM5),
@@ -159,22 +159,22 @@ enum SonyMakerNote {
     }
 
     /// Structural sniff for signatureless maker notes: a sane entry count
-    /// whose first few entries carry valid TIFF field types. Random non-IFD
-    /// bytes (other vendors' signatures, ciphered blobs) fail this.
-    private static func looksLikeBareIFD(in reader: ByteReader, at offset: Int) -> Bool {
-        guard let count = try? reader.uint16(at: offset), count > 0, count <= 0x400 else {
+    /// fitting within `byteCount` whose first few entries carry valid TIFF
+    /// field types. Propagates `.truncated` when the buffer ends mid-probe so
+    /// streamed head reads fetch more bytes instead of misclassifying as
+    /// malformed.
+    private static func looksLikeBareIFD(in reader: ByteReader, at offset: Int, byteCount: Int) throws -> Bool {
+        let count = try reader.uint16(at: offset)
+        guard count > 0, count <= 0x400, 2 + Int(count) * 12 + 4 <= byteCount else {
             return false
         }
         let probe = min(Int(count), 4)
         for i in 0..<probe {
             let entryOffset = offset + 2 + i * 12
-            guard let rawType = try? reader.uint16(at: entryOffset + 2),
-                TIFF.FieldType(rawValue: rawType) != nil,
-                let entryCount = try? reader.uint32(at: entryOffset + 4),
-                entryCount < 1 << 24
-            else {
-                return false
-            }
+            let rawType = try reader.uint16(at: entryOffset + 2)
+            guard TIFF.FieldType(rawValue: rawType) != nil else { return false }
+            let entryCount = try reader.uint32(at: entryOffset + 4)
+            guard entryCount < 1 << 24 else { return false }
         }
         return true
     }

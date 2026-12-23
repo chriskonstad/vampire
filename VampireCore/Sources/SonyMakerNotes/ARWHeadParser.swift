@@ -90,7 +90,8 @@ public enum ARWHeadParser {
         in reader: ByteReader,
         metadata: ARWMetadata
     ) throws -> MakerNoteData? {
-        if (try? reader.bytes(at: entry.valueOffset, count: 8)) == FujiMakerNote.signature {
+        guard entry.count >= 8 else { return nil }
+        if try reader.bytes(at: entry.valueOffset, count: 8) == FujiMakerNote.signature {
             return try FujiMakerNote.parse(
                 in: reader,
                 makerNoteOffset: entry.valueOffset,
@@ -125,12 +126,12 @@ public enum ARWHeadParser {
         formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
         guard var date = formatter.date(from: string) else { return nil }
 
-        if let subSecEntry = exifIFD.entry(tag: ExifTag.subSecTimeOriginal),
-            let subSec = try? TIFF.asciiValue(of: subSecEntry, in: reader),
-            !subSec.isEmpty,
-            let fraction = Double("0.\(subSec)")
-        {
-            date.addTimeInterval(fraction)
+        if let subSecEntry = exifIFD.entry(tag: ExifTag.subSecTimeOriginal) {
+            let subSec = try TIFF.asciiValue(of: subSecEntry, in: reader)
+                .trimmingCharacters(in: .whitespaces)
+            if !subSec.isEmpty, let fraction = Double("0.\(subSec)") {
+                date.addTimeInterval(fraction)
+            }
         }
         return date
     }

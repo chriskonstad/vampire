@@ -321,6 +321,37 @@ final class IndexStoreTests: XCTestCase {
         let values: [Float] = [0, -0, .pi, -1e-30, 1e30, .greatestFiniteMagnitude]
         XCTAssertEqual(floats(from: data(from: values)), values)
     }
+
+    func testScaleTo4000PhotosBatchFetchAndPruneExceedsSQLiteVariableLimit() throws {
+        // 4,000 61MP photos: batch upsert, scoped fetch, and 2,500-reject
+        // removal (well past SQLite's historical 999 bind-parameter cap) must
+        // succeed quickly while keeping keepers and maybes intact.
+        let ids = (0..<4000).map { String(format: "camera:DSC%05d.ARW@%lld", $0, 1_750_000_000_000 + Int64($0) * 100) }
+        let records = ids.enumerated().map { idx, id in record(id, date: Double(idx) * 0.1, indexed: true) }
+        try store.upsert(records)
+
+        let session = try store.createSession(name: "4K Card", assetIDs: ids, kind: .camera)
+        let fetched = try store.assets(ids: Array(ids.prefix(2500)))
+        XCTAssertEqual(fetched.count, 2500)
+
+        let log = try store.makeIntentLog(forSession: session.id)
+        let rejects = Array(ids[0..<2500])
+        let keeps = Array(ids[2500..<3500])
+        let maybes = Array(ids[3500..<3700])
+        for id in rejects { log.set(.reject, for: id) }
+        for id in keeps { log.set(.keep, for: id) }
+        for id in maybes { log.set(.maybe, for: id) }
+
+        try store.removeIntents(forAssets: rejects, inSession: session.id)
+        try store.removeAssets(rejects, fromSession: session.id)
+        try store.deleteAssets(ids: rejects)
+
+        let reloaded = try store.makeIntentLog(forSession: session.id)
+        XCTAssertEqual(reloaded.counts[.keep], 1000)
+        XCTAssertEqual(reloaded.counts[.maybe], 200)
+        XCTAssertNil(reloaded.counts[.reject])
+        XCTAssertEqual(try store.assetIDs(inSession: session.id).count, 1500)
+    }
 }
 
 /// Pure signal math (exposure histogram, blink counting, IoU) — the numbers
@@ -424,6 +455,70 @@ final class SignalAnalysisTests: XCTestCase {
         XCTAssertGreaterThan(stats.clipped, 0.3)
         XCTAssertGreaterThan(stats.crushed, 0.3)
         XCTAssertEqual(stats.mean, 0.5, accuracy: 0.1)
+    }
+
+    func testEyeOpennessIsRotationInvariantForTiltedHead() {
+        // Repro: axis-aligned bbox height/width reported a completely closed
+        // eye tilted by 25° as wide open (tan 25° ≈ 0.46 > 0.30).
+        func rotate(_ pts: [CGPoint], degrees: Double) -> [CGPoint] {
+            let rad = degrees * .pi / 180
+            let c = cos(rad)
+            let s = sin(rad)
+            return pts.map { p in
+                let dx = p.x - 0.5
+                let dy = p.y - 0.5
+                return CGPoint(x: 0.5 + dx * c - dy * s, y: 0.5 + dx * s + dy * c)
+            }
+        }
+        // 6-point eye contour: left corner, 2 upper lid, right corner, 2 lower lid.
+        let closedHorizontal: [CGPoint] = [
+            CGPoint(x: 0.2, y: 0.50),
+            CGPoint(x: 0.4, y: 0.515),
+            CGPoint(x: 0.6, y: 0.515),
+            CGPoint(x: 0.8, y: 0.50),
+            CGPoint(x: 0.6, y: 0.485),
+            CGPoint(x: 0.4, y: 0.485),
+        ]
+        let openHorizontal: [CGPoint] = [
+            CGPoint(x: 0.2, y: 0.50),
+            CGPoint(x: 0.4, y: 0.60),
+            CGPoint(x: 0.6, y: 0.60),
+            CGPoint(x: 0.8, y: 0.50),
+            CGPoint(x: 0.6, y: 0.40),
+            CGPoint(x: 0.4, y: 0.40),
+        ]
+        let closedTilted = rotate(closedHorizontal, degrees: 28)
+        let openTilted = rotate(openHorizontal, degrees: 28)
+
+        let closedScore = try! XCTUnwrap(SignalAnalysis.eyeOpenness(of: closedTilted))
+        let openScore = try! XCTUnwrap(SignalAnalysis.eyeOpenness(of: openTilted))
+        XCTAssertLessThan(closedScore, SignalAnalysis.blinkThreshold)
+        XCTAssertGreaterThan(openScore, 0.5)
+    }
+
+    func testBestMemberRankingPrefersIndexedGroupPortraitOverUnindexedOrFaceless() {
+        // Repro: (closedEyesCount ?? 0) == 0 gave unindexed stubs and 0-face
+        // shots a higher leading tuple element than a 4-person group portrait
+        // where 1 background face blinked.
+        var groupWithOneBlink = AssetIndexRecord(
+            assetID: "group", creationDate: nil, pixelWidth: 9504, pixelHeight: 6336,
+            isRAW: true, indexedAt: Date(), bestFaceQuality: 0.88, faceCount: 4)
+        groupWithOneBlink.closedEyesCount = 1
+        groupWithOneBlink.aestheticScore = 0.7
+
+        let unindexedStub = AssetIndexRecord(
+            assetID: "stub", creationDate: nil, pixelWidth: 9504, pixelHeight: 6336,
+            isRAW: true, indexedAt: nil)
+
+        var missedFaces = AssetIndexRecord(
+            assetID: "floor", creationDate: nil, pixelWidth: 9504, pixelHeight: 6336,
+            isRAW: true, indexedAt: Date(), faceCount: 0)
+        missedFaces.closedEyesCount = 0
+        missedFaces.aestheticScore = 0.1
+
+        let index = ["group": groupWithOneBlink, "stub": unindexedStub, "floor": missedFaces]
+        XCTAssertEqual(SignalAnalysis.bestBurstMemberID(among: ["stub", "group"], index: index), "group")
+        XCTAssertEqual(SignalAnalysis.bestBurstMemberID(among: ["floor", "group"], index: index), "group")
     }
 
     private func solidImage(r: UInt8, g: UInt8, b: UInt8) -> CGImage {

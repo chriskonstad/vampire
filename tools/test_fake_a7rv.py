@@ -105,7 +105,7 @@ class Card:
                 "created_ms": 1_700_000_000_000 + i * 60_000,
                 "width": 4000,
                 "height": 3000,
-                "format": "0x31",
+                "format": "B101",
                 "rating": 0,
             })
         with open(os.path.join(self.root, "card.json"), "w") as f:
@@ -301,7 +301,7 @@ class FakeCameraHandshakeTest(unittest.TestCase):
                         "created_ms": 1_700_000_060_000,
                         "width": 4000,
                         "height": 3000,
-                        "format": "0x31",
+                        "format": "B101",
                         "rating": 0,
                     },
                 ], f)
@@ -329,6 +329,34 @@ class FakeCameraHandshakeTest(unittest.TestCase):
         finally:
             conn.close()
             event.close()
+
+    def test_handles_non_dsc_filenames_and_unknown_event_connection(self):
+        # Bogus InitEventRequest connection numbers must not crash the server,
+        # and non-DSC filenames (like Fuji DSCF2030.RAF) must list cleanly.
+        bogus = socket.create_connection(("127.0.0.1", self.card.port), timeout=5)
+        try:
+            bogus.sendall(pkt(INIT_EVENT_REQUEST, struct.pack("<I", 0xDEAD_BEEF)))
+        finally:
+            bogus.close()
+
+        card_json = os.path.join(self.card.root, "card.json")
+        with open(card_json) as f:
+            original = f.read()
+        try:
+            fuji_shot = dict(self.card.shots[0], name="DSCF2030.RAF")
+            with open(card_json, "w") as f:
+                json.dump([fuji_shot], f)
+            conn, event = self.card.command_channel()
+            try:
+                rc, listing = self.card.command(conn, GET_CONTENTS_INFO_LIST, (0, 0))
+                self.assertEqual(rc, OK)
+                self.assertIn(b"DSCF2030.RAF", listing)
+            finally:
+                conn.close()
+                event.close()
+        finally:
+            with open(card_json, "w") as f:
+                f.write(original)
 
 
 if __name__ == "__main__":

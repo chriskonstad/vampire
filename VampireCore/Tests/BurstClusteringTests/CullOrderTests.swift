@@ -104,4 +104,32 @@ final class CullOrderTests: XCTestCase {
         XCTAssertEqual(a.flat, b.flat)
         XCTAssertEqual(a.flat.last, "z")  // no date sorts as the distant past
     }
+
+    func testScaleTo4000PhotosOrderAndFlatIndexLookup() {
+        var photos: [(id: String, date: Date?)] = []
+        var bursts: [(id: String, memberIDs: [String])] = []
+        photos.reserveCapacity(4000)
+        var i = 0
+        var time: TimeInterval = 0
+        while i < 4000 {
+            let groupSize = (i % 7 == 0) ? min(12, 4000 - i) : 1
+            var members: [String] = []
+            for f in 0..<groupSize {
+                let id = "p\(i + f)"
+                photos.append((id, t0 + time))
+                members.append(id)
+                time += 0.1
+            }
+            if groupSize > 1 { bursts.append((members[0], members)) }
+            time += 10
+            i += groupSize
+        }
+        let order = CullOrder(
+            photos: photos, bursts: bursts,
+            settings: .init(direction: .newestFirst, bestFirst: true))
+        XCTAssertEqual(order.flat.count, 4000)
+        for (expected, id) in order.flat.enumerated() {
+            XCTAssertEqual(order.flatIndex(of: id), expected)
+        }
+    }
 }

@@ -148,6 +148,18 @@ final class PagerSimulationTests: XCTestCase {
         assertSettled(&sim)
     }
 
+    func testUncachedCameraFramesGivingUpRecoverWhenPreviewsArrive() {
+        // Repro: uncached camera shots with no RAM thumbnail yet fail 3x in a
+        // row while the user sits on the photo, then Wi-Fi delivers them.
+        var sim = PagerSimulator(stackSizes: [1, 4, 1], allReady: false)
+        for _ in 0..<12 where !sim.outstanding.isEmpty {
+            sim.deliver(at: 0, fail: true)
+        }
+        XCTAssertTrue(sim.loader.hasGivenUp(on: sim.current!))
+        sim.becomeReady(sim.current!)
+        assertSettled(&sim, "recovered after Wi-Fi preview arrival")
+    }
+
     // MARK: Randomized sessions
 
     func testRandomSessionsKeepEveryInvariant() {

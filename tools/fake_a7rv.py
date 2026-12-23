@@ -75,7 +75,9 @@ class Card:
         for s in page:
             source = self.path(s["source"])
             path = f"C:/DCIM/100MSDCF/{s['name']}".encode() + b"\0"
-            out += struct.pack("<7I", 1, s["cid"], 100, int(s["name"][3:8]), 0, 0, 1)
+            digits = "".join(ch for ch in os.path.splitext(s["name"])[0] if ch.isdigit())
+            fileno = int(digits[-5:]) if digits else (s["cid"] & 0xFFFF)
+            out += struct.pack("<7I", 1, s["cid"], 100, fileno, 0, 0, 1)
             out += struct.pack("<4Q", s["created_ms"], s["created_ms"], s["created_ms"], s["created_ms"])
             out += struct.pack("<iII", s.get("rating", 0), 0, 1)
             out += struct.pack("<I", 0)  # shot marks
@@ -159,16 +161,35 @@ def main():
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         if ptype == 1:  # InitCommandRequest
             card = Card(root)
+            now = time.monotonic()
             with lock:
+                stale = [k for k, (_, _, ts) in pending.items() if now - ts > 15]
+                for k in stale:
+                    old_conn, _, _ = pending.pop(k)
+                    try:
+                        old_conn.close()
+                    except OSError:
+                        pass
                 number = len(pending) + 1 + int.from_bytes(os.urandom(2), "little")
-                pending[number] = (conn, card)
+                pending[number] = (conn, card, now)
             reply = struct.pack("<I", number) + b"\0" * 16 + "ILCE-7RM5\0".encode("utf-16-le") + struct.pack("<I", 0x10000)
             conn.sendall(pkt(2, reply))
             print(f"{addr[0]} connected — card has {len(card.shots)} shots", flush=True)
         elif ptype == 3:  # InitEventRequest: start serving the command channel
+            if len(payload) < 4:
+                conn.close()
+                return
             number = struct.unpack_from("<I", payload)[0]
             with lock:
-                command, card = pending.pop(number)
+                entry = pending.pop(number, None)
+            if entry is None:
+                try:
+                    conn.sendall(pkt(5, struct.pack("<I", 1)))
+                except OSError:
+                    pass
+                conn.close()
+                return
+            command, card, _ = entry
             conn.sendall(pkt(4))
             threading.Thread(target=serve, args=(command, card, number), daemon=True).start()
             try:  # keep the event channel open (drained) for the session's life

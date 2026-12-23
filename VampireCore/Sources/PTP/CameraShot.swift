@@ -58,9 +58,21 @@ public enum CameraFrameIdentity {
     /// "camera:DSC05508.ARW@1793247396115" -> "DSC05508.ARW-1793247396115"
     /// (`camera:` dropped, `@` -> `-`, `/` -> `_`).
     public static func fileStem(forIndexID id: String) -> String {
-        String(id.dropFirst("camera:".count))
+        let stripped = id.hasPrefix("camera:") ? String(id.dropFirst("camera:".count)) : id
+        return
+            stripped
             .replacingOccurrences(of: "@", with: "-")
             .replacingOccurrences(of: "/", with: "_")
+    }
+
+    /// Stable temp filename for a resumable RAW download: includes millisecond
+    /// capture time (so card reformats reusing slot/contentID/filename never
+    /// splice two different shots together, and reconnects that shift
+    /// contentID still resume) while preserving the original file extension
+    /// at the end for PhotoKit UTI detection.
+    public static func partialImportFileName(for photo: CameraPhoto) -> String {
+        let safeName = photo.filename.replacingOccurrences(of: "/", with: "_")
+        return "\(photo.createdUTCms)-\(safeName)"
     }
 
     /// Inverse of `fileStem` for cached-file names: strips the known
@@ -99,5 +111,98 @@ public enum CardListing {
         let gone = knownIDs.subtracting(onCardIDs)
         let photos = list.sorted { $0.createdUTCms < $1.createdUTCms }
         return CardListingResult(photos: photos, fresh: fresh, gone: gone)
+    }
+}
+
+/// Pure prefetch scheduler for 2,000–4,000+ shot camera sessions:
+/// 1. `priority` (the pager's ±4 window) fetches full cull previews first so
+///    an open photo never waits behind thousands of grid thumbnails.
+/// 2. Missing grid thumbnails stream in `displayOrder` (newest-first by
+///    default, filling the visible top of the grid immediately).
+/// 3. Full cull previews backfill in `displayOrder` via cursors (amortized
+///    O(1) per step instead of O(N²) linear rescans).
+public struct CameraPrefetchPlanner: Sendable {
+    public enum NextWork: Equatable, Sendable {
+        case thumbnail(CameraPhoto)
+        case preview(CameraPhoto)
+    }
+
+    public private(set) var orderedPhotos: [CameraPhoto] = []
+    private var byID: [String: CameraPhoto] = [:]
+    private var displayOrderIDs: [String] = []
+    private var priority: [CameraPhoto] = []
+    private var thumbCursor = 0
+    private var previewCursor = 0
+
+    public init() {}
+
+    public mutating func setPhotos(_ photos: [CameraPhoto]) {
+        byID = Dictionary(photos.map { ($0.indexID, $0) }, uniquingKeysWith: { a, _ in a })
+        rebuildOrder(fallbackPhotos: photos)
+    }
+
+    public mutating func setDisplayOrder(_ ids: [String], fallbackPhotos: [CameraPhoto]) {
+        guard ids != displayOrderIDs else { return }
+        displayOrderIDs = ids
+        rebuildOrder(fallbackPhotos: fallbackPhotos)
+    }
+
+    public mutating func setPriority(_ ids: [String]) {
+        priority = ids.compactMap { byID[$0] }
+    }
+
+    public mutating func resetCursors() {
+        thumbCursor = 0
+        previewCursor = 0
+    }
+
+    private mutating func rebuildOrder(fallbackPhotos: [CameraPhoto]) {
+        if displayOrderIDs.isEmpty {
+            orderedPhotos = fallbackPhotos.reversed()
+        } else {
+            var seen = Set<String>()
+            seen.reserveCapacity(fallbackPhotos.count)
+            var out: [CameraPhoto] = []
+            out.reserveCapacity(fallbackPhotos.count)
+            for id in displayOrderIDs where seen.insert(id).inserted {
+                if let photo = byID[id] { out.append(photo) }
+            }
+            for photo in fallbackPhotos.reversed() where seen.insert(photo.indexID).inserted {
+                out.append(photo)
+            }
+            orderedPhotos = out
+        }
+        resetCursors()
+    }
+
+    public mutating func next(
+        hasPreview: (String) -> Bool,
+        hasThumbnail: (String) -> Bool,
+        inFlight: Set<String>,
+        failed: Set<String>
+    ) -> NextWork? {
+        func needsPreview(_ photo: CameraPhoto) -> Bool {
+            let id = photo.indexID
+            return !hasPreview(id) && !inFlight.contains(id) && !failed.contains(id)
+        }
+        if let urgent = priority.first(where: needsPreview) {
+            return .preview(urgent)
+        }
+        while thumbCursor < orderedPhotos.count {
+            let candidate = orderedPhotos[thumbCursor]
+            thumbCursor += 1
+            let id = candidate.indexID
+            if !hasThumbnail(id), !hasPreview(id), !inFlight.contains(id) {
+                return .thumbnail(candidate)
+            }
+        }
+        while previewCursor < orderedPhotos.count {
+            let candidate = orderedPhotos[previewCursor]
+            previewCursor += 1
+            if needsPreview(candidate) {
+                return .preview(candidate)
+            }
+        }
+        return nil
     }
 }

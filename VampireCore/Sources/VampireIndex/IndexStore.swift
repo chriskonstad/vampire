@@ -10,7 +10,12 @@ public final class IndexStore: @unchecked Sendable {
     private let dbQueue: DatabaseQueue
 
     public convenience init(path: String) throws {
-        try self.init(dbQueue: DatabaseQueue(path: path))
+        let queue = try DatabaseQueue(path: path)
+        try queue.writeWithoutTransaction { db in
+            try db.execute(sql: "PRAGMA journal_mode = WAL")
+            try db.execute(sql: "PRAGMA synchronous = NORMAL")
+        }
+        try self.init(dbQueue: queue)
     }
 
     /// In-memory store for tests and previews.
@@ -161,6 +166,23 @@ public final class IndexStore: @unchecked Sendable {
         }
     }
 
+    /// Fetches only the requested assets (chunked well under SQLite's bind
+    /// variable limit so 4,000-photo sessions never pull the whole database).
+    public func assets(ids: [String]) throws -> [AssetIndexRecord] {
+        guard !ids.isEmpty else { return [] }
+        return try dbQueue.read { db in
+            var result: [AssetIndexRecord] = []
+            result.reserveCapacity(ids.count)
+            for chunk in Self.chunks(of: ids) {
+                result +=
+                    try AssetIndexRecord
+                    .filter(chunk.contains(Column("assetID")))
+                    .fetchAll(db)
+            }
+            return result
+        }
+    }
+
     public func allAssets() throws -> [AssetIndexRecord] {
         try dbQueue.read { db in
             try AssetIndexRecord
@@ -190,8 +212,17 @@ public final class IndexStore: @unchecked Sendable {
     }
 
     public func deleteAssets(ids: [String]) throws {
+        guard !ids.isEmpty else { return }
         try dbQueue.write { db in
-            _ = try AssetIndexRecord.deleteAll(db, keys: ids)
+            for chunk in Self.chunks(of: ids) {
+                _ = try AssetIndexRecord.deleteAll(db, keys: chunk)
+            }
+        }
+    }
+
+    private static func chunks(of ids: [String], size: Int = 500) -> [ArraySlice<String>] {
+        stride(from: 0, to: ids.count, by: size).map { start in
+            ids[start..<min(start + size, ids.count)]
         }
     }
 
@@ -319,12 +350,14 @@ public final class IndexStore: @unchecked Sendable {
     /// Drops assets from a session (e.g. rejects that were applied and no
     /// longer exist in the library).
     public func removeAssets(_ assetIDs: [String], fromSession sessionID: String) throws {
+        guard !assetIDs.isEmpty else { return }
         try dbQueue.write { db in
-            for assetID in assetIDs {
-                try db.execute(
-                    sql: "DELETE FROM session_asset WHERE sessionID = ? AND assetID = ?",
-                    arguments: [sessionID, assetID]
-                )
+            for chunk in Self.chunks(of: assetIDs) {
+                _ =
+                    try SessionAssetRow
+                    .filter(Column("sessionID") == sessionID)
+                    .filter(chunk.contains(Column("assetID")))
+                    .deleteAll(db)
             }
         }
     }
@@ -376,11 +409,14 @@ public final class IndexStore: @unchecked Sendable {
     /// in counts or undo history. Other assets' history is untouched.
     public func removeIntents(forAssets assetIDs: [String], inSession sessionID: String) throws {
         guard !assetIDs.isEmpty else { return }
-        _ = try dbQueue.write { db in
-            try IntentRow
-                .filter(Column("sessionID") == sessionID)
-                .filter(assetIDs.contains(Column("assetID")))
-                .deleteAll(db)
+        try dbQueue.write { db in
+            for chunk in Self.chunks(of: assetIDs) {
+                _ =
+                    try IntentRow
+                    .filter(Column("sessionID") == sessionID)
+                    .filter(chunk.contains(Column("assetID")))
+                    .deleteAll(db)
+            }
         }
     }
 

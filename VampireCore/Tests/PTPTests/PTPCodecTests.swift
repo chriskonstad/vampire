@@ -123,6 +123,29 @@ final class PTPCodecTests: XCTestCase {
         XCTAssertTrue(asm.isShort)  // promised 1000, delivered 3
     }
 
+    func testDataPhaseIgnoresMismatchedTransactionID() throws {
+        var asm = PTPDataPhaseAssembler(transactionID: 7)
+        var stale = PTPWriter()
+        stale.u32(6)  // wrong transaction ID
+        stale.bytes(Data([0xDE, 0xAD]))
+        XCTAssertEqual(try asm.accept(PTPIPPacket(type: .data, payload: stale.data)), .ignored)
+        XCTAssertTrue(asm.data.isEmpty)
+    }
+
+    func testUnknownLengthDataPhaseIsNotShort() throws {
+        var asm = PTPDataPhaseAssembler(transactionID: 9)
+        var start = PTPWriter()
+        start.u32(9)
+        start.u64(UInt64.max)  // PTP/IP unknown length sentinel
+        var end = PTPWriter()
+        end.u32(9)
+        end.bytes(Data([1, 2, 3, 4]))
+        _ = try asm.accept(PTPIPPacket(type: .startData, payload: start.data))
+        _ = try asm.accept(PTPIPPacket(type: .endData, payload: end.data))
+        XCTAssertTrue(asm.isComplete)
+        XCTAssertFalse(asm.isShort)
+    }
+
     // MARK: - Handshake
 
     func testInitCommandHandshakeRoundTrip() throws {

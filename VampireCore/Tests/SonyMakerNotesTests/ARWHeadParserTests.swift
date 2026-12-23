@@ -178,4 +178,63 @@ final class ARWHeadParserTests: XCTestCase {
             return XCTFail("should give up past the cap")
         }
     }
+
+    func testBareIFDMakerNoteTruncatedAtEveryByteBoundaryPreservesFocusLocation() {
+        // Repro: A7RV signatureless maker notes truncated between +12 and +46
+        // bytes made looksLikeBareIFD swallow .truncated via try?, throw
+        // .malformed, and ARWHeadParser caught .malformed and returned nil —
+        // silently dropping FocusLocation forever.
+        let b = TIFFBuilder(endianness: .little)
+        let extra = (0..<6).map { i in
+            TIFFBuilder.EntrySpec(tag: UInt16(0x2010 + i), type: 3, count: 1, payload: b.shortValues([1]))
+        }
+        let full = TIFFBuilder.sonyARWHead(
+            focusLocation: [9504, 6336, 4870, 2072],
+            makerNoteSignature: nil,
+            extraMakerNoteTags: extra
+        )
+        for cut in 1..<full.count {
+            let session = HeadParseSession()
+            let first = session.ingest(Data(full.prefix(cut)))
+            let finalStep: HeadParseSession.Step
+            if case .needMoreData = first {
+                finalStep = session.ingest(Data(full.suffix(from: cut)))
+            } else {
+                finalStep = first
+            }
+            guard case .done(let metadata) = finalStep else {
+                return XCTFail("cut at \(cut)/\(full.count) failed: \(finalStep)")
+            }
+            XCTAssertEqual(
+                metadata.focusLocation,
+                FocusLocation(imageWidth: 9504, imageHeight: 6336, x: 4870, y: 2072),
+                "lost FocusLocation when chunk boundary fell at byte \(cut)"
+            )
+        }
+    }
+
+    func testJPEGWithPreExifQuantizationTableFillBytesAndChunkedAPP1() throws {
+        // Repro: JPEGSegments rejected non-APP markers (like 0xFFDB DQT or
+        // 0xFF fill bytes) and swallowed .truncated inside the APP1 header.
+        let baseJPEG = TIFFBuilder.fujiJPEGHead()
+        // Splice 0xFF fill bytes + a dummy DQT (0xFFDB, len 6) right after SOI (0xFFD8).
+        var jpeg = Data([0xFF, 0xD8, 0xFF, 0xFF, 0xDB, 0x00, 0x06, 0x00, 0x10, 0x10, 0x10])
+        jpeg.append(baseJPEG.dropFirst(2))
+
+        for cut in 1..<min(jpeg.count, 48) {
+            let session = HeadParseSession()
+            let first = session.ingest(Data(jpeg.prefix(cut)))
+            let finalStep: HeadParseSession.Step
+            if case .needMoreData = first {
+                finalStep = session.ingest(Data(jpeg.suffix(from: cut)))
+            } else {
+                finalStep = first
+            }
+            guard case .done(let metadata) = finalStep else {
+                return XCTFail("JPEG cut at \(cut) failed: \(finalStep)")
+            }
+            XCTAssertEqual(metadata.model, "X-T5")
+            XCTAssertNotNil(metadata.focusLocation)
+        }
+    }
 }

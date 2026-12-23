@@ -150,4 +150,45 @@ final class WindowedLoaderTests: XCTestCase {
         XCTAssertNil(loader.image(for: "p5"))
         XCTAssertEqual(starts(loader.focus(on: 5, in: keys)).first?.key, "p5")
     }
+
+    func testUpstreamChangeRevivesGivenUpCurrentFrameWithoutMoving() {
+        // Repro: uncached camera frames with no RAM thumbnail synchronously
+        // delivered nil 3 times (hasGivenUp == true), and when the preview
+        // arrived over Wi-Fi (imageRevision bump on the same index), focus()
+        // did not clear failures because current == keys[index].
+        var loader = Loader(maxRetries: 2)
+        var request = starts(loader.focus(on: 10, in: keys)).first { $0.key == "p10" }!
+        for _ in 1...2 {
+            request = starts(loader.deliver(request, image: nil, isFinal: true, isFull: false)).first!
+        }
+        _ = loader.deliver(request, image: nil, isFinal: true, isFull: false)
+        XCTAssertTrue(loader.hasGivenUp(on: "p10"))
+
+        loader.noteUpstreamChanged()
+        let restarted = starts(loader.focus(on: 10, in: keys))
+        XCTAssertEqual(restarted.first?.key, "p10")
+    }
+
+    func testViewportGrowthDoesNotAcceptInFlightSmallerLoadAsFull() {
+        // Repro: invalidateAll() cleared `full` but left in-flight requests
+        // running; when an old small-viewport load finished, deliver() marked
+        // it full and never fetched the sharper size.
+        var loader = Loader()
+        let smallReq = starts(loader.focus(on: 10, in: keys)).first { $0.key == "p10" }!
+        loader.invalidateAll()
+        let afterGrow = starts(loader.focus(on: 10, in: keys))
+        // Either cancelled+restarted immediately, or smallReq must not count as full when it finishes.
+        if let sharpReq = afterGrow.first(where: { $0.key == "p10" }) {
+            XCTAssertNotEqual(sharpReq.token, smallReq.token)
+            _ = loader.deliver(smallReq, image: "small", isFinal: true, isFull: true)
+            XCTAssertFalse(loader.hasFullImage(for: "p10"))
+            _ = loader.deliver(sharpReq, image: "sharp", isFinal: true, isFull: true)
+            XCTAssertTrue(loader.hasFullImage(for: "p10"))
+            XCTAssertEqual(loader.image(for: "p10"), "sharp")
+        } else {
+            let followUp = starts(loader.deliver(smallReq, image: "small", isFinal: true, isFull: true))
+            XCTAssertFalse(loader.hasFullImage(for: "p10"))
+            XCTAssertTrue(followUp.contains { $0.key == "p10" })
+        }
+    }
 }

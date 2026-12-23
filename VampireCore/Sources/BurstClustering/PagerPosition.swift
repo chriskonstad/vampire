@@ -115,12 +115,19 @@ public struct PagerPosition: Equatable, Sendable {
     /// longer where it was. Returns those stacks so their views can scroll
     /// back to the top too.
     @discardableResult
-    public mutating func reconcile(from previous: CullOrder, to order: CullOrder) -> [String] {
+    public mutating func reconcile(from previous: CullOrder, to order: CullOrder, now: Date = Date()) -> [String] {
         let photoID = currentPhotoID(in: previous)
         if let photoID, let stack = order.stack(containing: photoID) {
-            if stack.id != stackID { stackID = stack.id }
+            stackID = stack.id
+            if let currentPending = pending, currentPending.stackID != stack.id {
+                pending = Pending(stackID: stack.id, photoID: photoID, since: now)
+            }
+            if currentPhotoID(in: order) != photoID {
+                pending = Pending(stackID: stack.id, photoID: photoID, since: now)
+            }
         } else if order.stackIndex(ofStack: stackID) == nil {
             stackID = order.stacks.first?.id ?? ""
+            if pending?.stackID != stackID { pending = nil }
         }
         var reordered: [String] = []
         for stack in order.stacks where stack.isBurst && stack.id != stackID {
@@ -133,6 +140,7 @@ public struct PagerPosition: Equatable, Sendable {
             if pending?.stackID == stack.id { pending = nil }
         }
         shown = shown.filter { order.stackIndex(ofStack: $0.key) != nil }
+        resume = resume.filter { order.stackIndex(ofStack: $0.key) != nil }
         return reordered
     }
 }

@@ -44,7 +44,9 @@ enum RAFContainer {
 
 enum JPEGSegments {
     /// Walks JPEG markers from `jpegStart` and returns the TIFF buffer inside
-    /// the APP1 "Exif" segment.
+    /// the APP1 "Exif" segment. Tolerates standard non-APP markers (DQT, DHT,
+    /// SOF, COM), standalone markers, and 0xFF fill bytes while propagating
+    /// `.truncated` at every chunk boundary.
     static func exifTIFFData(in data: Data, jpegStart: Int) throws -> Data {
         let reader = ByteReader(data: data, endianness: .big)  // JPEG lengths are BE
         guard try reader.uint16(at: jpegStart) == 0xFFD8 else {
@@ -52,23 +54,39 @@ enum JPEGSegments {
         }
 
         var cursor = jpegStart + 2
-        for _ in 0..<64 {  // EXIF APP1 sits in the first few segments
-            let marker = try reader.uint16(at: cursor)
-            guard (0xFFE0...0xFFFE).contains(marker) else {
-                throw ARWParseError.malformed("unexpected JPEG marker 0x\(String(marker, radix: 16))")
+        for _ in 0..<128 {
+            guard try reader.uint8(at: cursor) == 0xFF else {
+                throw ARWParseError.malformed("expected JPEG marker 0xFF at offset \(cursor)")
             }
-            // Entropy-coded data starts at SOS; EXIF must come before it.
-            if marker == 0xFFDA { break }
-            let length = Int(try reader.uint16(at: cursor + 2))  // includes the 2 length bytes
-            let payloadStart = cursor + 4
-            if marker == 0xFFE1,
-                (try? reader.bytes(at: payloadStart, count: 6)) == Data("Exif\0\0".utf8)
-            {
-                let tiffStart = payloadStart + 6
-                let tiffLength = length - 2 - 6
-                return try reader.bytes(at: tiffStart, count: tiffLength)
+            cursor += 1
+            var code = try reader.uint8(at: cursor)
+            while code == 0xFF {
+                cursor += 1
+                code = try reader.uint8(at: cursor)
             }
-            cursor += 2 + length
+            cursor += 1
+
+            if code == 0x00 {
+                throw ARWParseError.malformed("unexpected stuffed 0xFF00 outside JPEG scan")
+            }
+            // Entropy-coded data starts at SOS (0xDA); EOI is 0xD9. EXIF must precede both.
+            if code == 0xDA || code == 0xD9 { break }
+            // Standalone markers without a 2-byte length field (TEM, RST0..RST7, SOI).
+            if code == 0x01 || (0xD0...0xD8).contains(code) { continue }
+
+            let length = Int(try reader.uint16(at: cursor))  // includes the 2 length bytes
+            guard length >= 2 else {
+                throw ARWParseError.malformed("invalid JPEG segment length \(length)")
+            }
+            let payloadStart = cursor + 2
+            let payloadLength = length - 2
+            if code == 0xE1, payloadLength >= 6 {
+                let signature = try reader.bytes(at: payloadStart, count: 6)
+                if signature == Data("Exif\0\0".utf8) {
+                    return try reader.bytes(at: payloadStart + 6, count: payloadLength - 6)
+                }
+            }
+            cursor += length
         }
         throw ARWParseError.malformed("no EXIF APP1 segment found")
     }

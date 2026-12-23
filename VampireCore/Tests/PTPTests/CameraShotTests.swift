@@ -1,4 +1,5 @@
 import XCTest
+
 @testable import PTP
 
 private func photo(
@@ -77,6 +78,23 @@ final class CameraShotTests: XCTestCase {
         XCTAssertEqual(CameraFrameIdentity.indexID(forFileName: stem + ".jpg")?.id, id)
     }
 
+    func testPartialImportFileNameDistinguishesReusedContentIDAfterFormat() {
+        // Repro: partial RAW downloads keyed by slot-contentID-filename spliced
+        // bytes from an old card into a new RAW after an in-camera format.
+        let beforeFormat = photo(filename: "DSC00001.ARW", createdUTCms: 1_700_000_000_000, slot: 1, contentID: 1)
+        let afterFormat = photo(filename: "DSC00001.ARW", createdUTCms: 1_700_999_000_000, slot: 1, contentID: 1)
+        let sameAfterReconnect = photo(filename: "DSC00001.ARW", createdUTCms: 1_700_999_000_000, slot: 2, contentID: 9)
+
+        XCTAssertNotEqual(
+            CameraFrameIdentity.partialImportFileName(for: beforeFormat),
+            CameraFrameIdentity.partialImportFileName(for: afterFormat)
+        )
+        XCTAssertEqual(
+            CameraFrameIdentity.partialImportFileName(for: afterFormat),
+            CameraFrameIdentity.partialImportFileName(for: sameAfterReconnect)
+        )
+    }
+
     // MARK: - CardListing.merge
 
     func testMergeSortsByCaptureTime() {
@@ -110,5 +128,56 @@ final class CameraShotTests: XCTestCase {
         let result = CardListing.merge(known: [], list: [a, b])
         XCTAssertEqual(result.fresh.map(\.filename), ["A.ARW", "B.ARW"])
         XCTAssertTrue(result.gone.isEmpty)
+    }
+
+    // MARK: - CameraPrefetchPlanner (4k scale + priority preemption)
+
+    func testPrefetchPlannerPreemptsThumbnailsForPagerWindowAndStreamsNewestFirst() {
+        let shots = (0..<4000).map { i in
+            photo(filename: String(format: "DSC%05d.ARW", i), createdUTCms: UInt64(1_000_000 + i * 100))
+        }
+        var planner = CameraPrefetchPlanner()
+        planner.setPhotos(shots)
+
+        var previews = Set<String>()
+        var thumbs = Set<String>()
+        // Default order is newest-first (shot 3999 first, not shot 0!).
+        let first = planner.next(
+            hasPreview: previews.contains, hasThumbnail: thumbs.contains, inFlight: [], failed: [])
+        XCTAssertEqual(first, .thumbnail(shots[3999]))
+        thumbs.insert(shots[3999].indexID)
+
+        // Opening shot 1234 in the pager immediately preempts the remaining 3,999 thumbnails.
+        planner.setPriority([shots[1234].indexID, shots[1235].indexID])
+        let urgent = planner.next(
+            hasPreview: previews.contains, hasThumbnail: thumbs.contains, inFlight: [], failed: [])
+        XCTAssertEqual(urgent, .preview(shots[1234]))
+
+        // While 1234 is in flight on a Vision worker, the wire immediately pulls 1235!
+        let pipelined = planner.next(
+            hasPreview: previews.contains, hasThumbnail: thumbs.contains,
+            inFlight: [shots[1234].indexID], failed: [])
+        XCTAssertEqual(pipelined, .preview(shots[1235]))
+        previews.insert(shots[1234].indexID)
+        previews.insert(shots[1235].indexID)
+
+        // Once the pager window is satisfied, thumbnailing resumes at 3998.
+        let resumedThumb = planner.next(
+            hasPreview: previews.contains, hasThumbnail: thumbs.contains, inFlight: [], failed: [])
+        XCTAssertEqual(resumedThumb, .thumbnail(shots[3998]))
+
+        // Drain all 4,000 thumbnails + 4,000 previews in amortized O(N).
+        var steps = 0
+        while let work = planner.next(
+            hasPreview: previews.contains, hasThumbnail: thumbs.contains, inFlight: [], failed: [])
+        {
+            switch work {
+            case .thumbnail(let p): thumbs.insert(p.indexID)
+            case .preview(let p): previews.insert(p.indexID)
+            }
+            steps += 1
+        }
+        XCTAssertEqual(previews.count, 4000)
+        XCTAssertLessThanOrEqual(steps, 8000)
     }
 }

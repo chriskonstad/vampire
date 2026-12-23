@@ -54,6 +54,7 @@ public struct CullOrder: Equatable, Sendable {
     /// Every photo, stack by stack in display order.
     public let flat: [String]
     private let locations: [String: Location]
+    private let flatIndexByID: [String: Int]
     private let stackIndexByID: [String: Int]
 
     public static let empty = CullOrder(stacks: [])
@@ -117,16 +118,20 @@ public struct CullOrder: Equatable, Sendable {
         self.stacks = stacks
         var flat: [String] = []
         var locations: [String: Location] = [:]
+        var flatIndexByID: [String: Int] = [:]
         var stackIndexByID: [String: Int] = [:]
+        stackIndexByID.reserveCapacity(stacks.count)
         for (s, stack) in stacks.enumerated() {
             stackIndexByID[stack.id] = s
             for (m, id) in stack.memberIDs.enumerated() {
                 locations[id] = Location(stack: s, member: m)
+                flatIndexByID[id] = flat.count
                 flat.append(id)
             }
         }
         self.flat = flat
         self.locations = locations
+        self.flatIndexByID = flatIndexByID
         self.stackIndexByID = stackIndexByID
     }
 
@@ -141,11 +146,7 @@ public struct CullOrder: Equatable, Sendable {
     public func stackIndex(ofStack stackID: String) -> Int? { stackIndexByID[stackID] }
 
     public func flatIndex(of photoID: String) -> Int? {
-        guard let location = locations[photoID] else { return nil }
-        // Members before this stack, plus the member's own position.
-        var index = location.member
-        for s in 0..<location.stack { index += stacks[s].memberIDs.count }
-        return index
+        flatIndexByID[photoID]
     }
 
     // MARK: Navigation

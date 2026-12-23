@@ -49,6 +49,7 @@ public struct WindowedLoader<Key: Hashable, Image> {
     private var inFlight: [Key: Int] = [:]
     private var scheduler = RequestScheduler<Key>()
     private var nextToken = 0
+    private var minFullToken = 0
     private var current: Key?
     private var failures: [Key: Int] = [:]
 
@@ -102,13 +103,19 @@ public struct WindowedLoader<Key: Hashable, Image> {
     /// preview (not a stand-in).
     public mutating func deliver(_ request: Request, image: Image?, isFinal: Bool, isFull: Bool) -> [Effect] {
         let key = request.key
-        if let image { store(image, for: key) }
+        let isSharpEnough = request.token >= minFullToken
+        if let image, images[key] == nil || isSharpEnough || !full.contains(key) {
+            store(image, for: key)
+        }
         guard isFinal else { return [] }
         let isCurrentRequest = inFlight[key] == request.token
-        if isFull, images[key] != nil { full.insert(key) }
+        if isFull, isSharpEnough, images[key] != nil { full.insert(key) }
         if isCurrentRequest { inFlight[key] = nil }
         if image != nil {
             failures[key] = nil
+            if isCurrentRequest, !isSharpEnough, window.contains(key) {
+                scheduler.enqueue(key, priority: key == current ? .current : .prefetch)
+            }
         } else if isCurrentRequest, images[key] == nil, window.contains(key) {
             failures[key, default: 0] += 1
             if failures[key]! <= maxRetries {
@@ -118,9 +125,17 @@ public struct WindowedLoader<Key: Hashable, Image> {
         return pump()
     }
 
-    /// The viewport grew: everything needs the sharper size.
+    /// The viewport grew: everything needs the sharper size, including any
+    /// loads already in flight at the old smaller size.
     public mutating func invalidateAll() {
         full.removeAll()
+        minFullToken = nextToken + 1
+    }
+
+    /// New images became available upstream (e.g. camera frames landing over
+    /// Wi-Fi): clear retry exhaustion so even the current frame re-requests.
+    public mutating func noteUpstreamChanged() {
+        failures.removeAll()
     }
 
     // MARK: Internals

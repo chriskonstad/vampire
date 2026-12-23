@@ -164,6 +164,7 @@ struct PagerSimulator {
     /// A camera frame lands upstream; the app bumps imageRevision → refocus.
     mutating func becomeReady(_ photoID: String) {
         upstreamReady.insert(photoID)
+        loader.noteUpstreamChanged()
         focusLoader()
     }
 
@@ -184,6 +185,7 @@ struct PagerSimulator {
     mutating func settle() {
         for stackID in Array(scrolling.keys) { landScroll(in: stackID) }
         upstreamReady = Set(photos.map(\.id))
+        loader.noteUpstreamChanged()
         advanceClock(5)
         var guardCount = 0
         while !outstanding.isEmpty, guardCount < 10_000 {

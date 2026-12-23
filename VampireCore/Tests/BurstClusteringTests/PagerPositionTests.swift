@@ -107,4 +107,36 @@ final class PagerPositionTests: XCTestCase {
         XCTAssertEqual(position.reconcile(from: order, to: appended), [])
         XCTAssertEqual(position.currentPhotoID(in: appended), "b2")
     }
+
+    func testReconcileKeepsCurrentPhotoWhenMergedIntoNonFirstSlotOfNewStack() {
+        // Repro: viewing single photo "c" (never reported via ScrollView) when
+        // an older "c0" and newer "c2" arrive to form burst "c0" = ["c2", "c", "c0"].
+        // reconcile moved stackID to "c0" without setting pending/shown, so
+        // currentPhotoID jumped from "c" to "c2".
+        let before = CullOrder(
+            photos: [("a", t0), ("c", t0 + 20)],
+            bursts: [], settings: .init(direction: .newestFirst, bestFirst: false))
+        var position = PagerPosition(photoID: "c", in: before, now: t0)
+        XCTAssertEqual(position.currentPhotoID(in: before), "c")
+
+        let after = CullOrder(
+            photos: [("a", t0), ("c0", t0 + 19.9), ("c", t0 + 20.0), ("c2", t0 + 20.1)],
+            bursts: [("c0", ["c0", "c", "c2"])], settings: .init(direction: .newestFirst, bestFirst: false))
+        position.reconcile(from: before, to: after)
+        XCTAssertEqual(position.stackID, "c0")
+        XCTAssertEqual(position.currentPhotoID(in: after), "c")
+        XCTAssertEqual(position.pendingPhotoID(inStack: "c0"), "c")
+    }
+
+    func testReconcileKeepsCurrentPhotoAcrossDirectionFlipWithoutPriorReport() {
+        var position = PagerPosition(photoID: "b3", in: order, now: t0)
+        // Before any ScrollView report lands, user flips direction to oldestFirst:
+        // stack "b1" becomes ["b1", "b2", "b3"], where "b3" is now index 2.
+        let flipped = CullOrder(
+            photos: [("a", t0), ("b1", t0 + 10), ("b2", t0 + 10.1), ("b3", t0 + 10.2), ("c", t0 + 20)],
+            bursts: [("b1", ["b1", "b2", "b3"])], settings: .init(direction: .oldestFirst, bestFirst: false))
+        position.reconcile(from: order, to: flipped)
+        XCTAssertEqual(position.currentPhotoID(in: flipped), "b3")
+        XCTAssertEqual(position.pendingPhotoID(inStack: "b1"), "b3")
+    }
 }
