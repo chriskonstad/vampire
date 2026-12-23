@@ -28,6 +28,7 @@ struct PagerView: View {
     /// Order comes from `model.order`; the counter, burst indicator,
     /// ratings and preloading all derive from this.
     @State private var position: PagerPosition
+    @State private var lastReconciledOrder: CullOrder
     /// A scroll for one burst stack, carried out by that stack's
     /// ScrollViewReader. Stacks have no position *binding* on purpose: any
     /// write to one teleported the stack (screen recordings showed a
@@ -66,6 +67,7 @@ struct PagerView: View {
         // Must be State initial values: paged TabView ignores a selection
         // assigned in onAppear.
         _position = State(initialValue: PagerPosition(photoID: startPhotoID, in: order))
+        _lastReconciledOrder = State(initialValue: order)
     }
 
     var body: some View {
@@ -84,7 +86,7 @@ struct PagerView: View {
         }
         .background(.black)
         .overlay {
-            if showsCompletion {
+            if showsCompletion || (model.showUnratedOnly && model.order.stacks.isEmpty && !model.items.isEmpty) {
                 completionCard
             }
         }
@@ -96,14 +98,8 @@ struct PagerView: View {
             if isZoomedIn { isZoomedIn = false }
             focusLoader()
         }
-        .onChange(of: model.order) { old, new in
-            // New shots, re-clustering or a re-sort: stay on the same photo;
-            // bursts re-ranked off screen go back to their (new) top.
-            for stackID in position.reconcile(from: old, to: new) { topResets[stackID] = UUID() }
-            if let target = position.pendingPhotoID(inStack: position.stackID) {
-                burstScroll = BurstScroll(stackID: position.stackID, photoID: target, animated: false)
-                expireLater()
-            }
+        .onChange(of: model.order) { _, new in
+            reconcileIfNeeded(to: new)
             focusLoader()
         }
         .onChange(of: model.imageRevision) { _, _ in
@@ -130,8 +126,18 @@ struct PagerView: View {
             .multilineTextAlignment(.center)
             .foregroundStyle(.secondary)
             HStack(spacing: 12) {
-                Button("Keep Culling") { showsCompletion = false }
+                if model.showUnratedOnly {
+                    Button("Show All Photos") {
+                        showsCompletion = false
+                        model.showUnratedOnly = false
+                        reconcileIfNeeded(to: model.order)
+                        focusLoader()
+                    }
                     .buttonStyle(.bordered)
+                } else {
+                    Button("Keep Culling") { showsCompletion = false }
+                        .buttonStyle(.bordered)
+                }
                 Button("Back to Grid") { close() }
                     .buttonStyle(.borderedProminent)
             }
@@ -210,6 +216,7 @@ struct PagerView: View {
                     Image(systemName: "chevron.down").frame(width: 44, height: 36)
                 }
                 counterView
+                unratedFilterButton(compact: true)
                 Button {
                     showsAFOverlay.toggle()
                 } label: {
@@ -266,6 +273,7 @@ struct PagerView: View {
             counterView
             FaceStripView(assetID: currentAsset?.id, axis: .vertical)
             Spacer(minLength: 0)
+            unratedFilterButton(compact: true)
             Button {
                 showsAFOverlay.toggle()
             } label: {
@@ -299,8 +307,10 @@ struct PagerView: View {
     private var counterView: some View {
         // The camera line is always laid out (blank when unknown) so the
         // header height never changes while paging between photos.
-        VStack(spacing: 2) {
-            Text("\(currentStackIndex + 1) / \(model.order.stacks.count)")
+        let total = model.order.stacks.count
+        let current = total == 0 ? 0 : currentStackIndex + 1
+        return VStack(spacing: 2) {
+            Text("\(current) / \(total)")
                 .font(.caption.bold())
                 .monospacedDigit()
             CameraModelLabel(assetID: currentAsset?.id)
@@ -325,18 +335,39 @@ struct PagerView: View {
 
     /// Moves to a photo: scrolls its burst (animated) when it's in the
     /// current stack, else pages over and lands the stack on it.
-    private func go(to photoID: String) {
+    private func go(to photoID: String, animateWithinStack: Bool = true) {
         let order = model.order
         let withinStack = order.stack(containing: photoID)?.id == position.stackID
         if withinStack {
             position.move(to: photoID, in: order)
-        } else {
+        } else if animateWithinStack {
             withAnimation { position.move(to: photoID, in: order) }
+        } else {
+            position.move(to: photoID, in: order)
         }
         if let stackID = order.stack(containing: photoID)?.id, position.pendingPhotoID(inStack: stackID) != nil {
-            burstScroll = BurstScroll(stackID: stackID, photoID: photoID, animated: withinStack)
+            burstScroll = BurstScroll(
+                stackID: stackID, photoID: photoID, animated: withinStack && animateWithinStack)
             expireLater()
         }
+    }
+
+    private func reconcileIfNeeded(to newOrder: CullOrder) {
+        guard newOrder != lastReconciledOrder else { return }
+        let old = lastReconciledOrder
+        lastReconciledOrder = newOrder
+        for stackID in position.reconcile(from: old, to: newOrder) { topResets[stackID] = UUID() }
+        if let target = position.pendingPhotoID(inStack: position.stackID) {
+            burstScroll = BurstScroll(stackID: position.stackID, photoID: target, animated: false)
+            expireLater()
+        }
+    }
+
+    private func toggleUnratedOnly() {
+        model.showUnratedOnly.toggle()
+        if !model.showUnratedOnly { showsCompletion = false }
+        reconcileIfNeeded(to: model.order)
+        focusLoader()
     }
 
     /// Leaves the pager; the grid scrolls to (and rings) this photo. Set
@@ -396,19 +427,51 @@ struct PagerView: View {
                 close()
             } label: {
                 Image(systemName: "chevron.down")
+                    .frame(width: 36, height: 32, alignment: .leading)
             }
             Spacer()
-            counterView
-            Spacer()
-            Button {
-                showsAFOverlay.toggle()
-            } label: {
-                Image(systemName: showsAFOverlay ? "viewfinder" : "viewfinder.trianglebadge.exclamationmark")
+            HStack(spacing: 12) {
+                unratedFilterButton(compact: false)
+                Button {
+                    showsAFOverlay.toggle()
+                } label: {
+                    Image(systemName: showsAFOverlay ? "viewfinder" : "viewfinder.trianglebadge.exclamationmark")
+                        .frame(width: 32, height: 32, alignment: .trailing)
+                }
             }
         }
+        .overlay { counterView }
         .padding(.horizontal)
         .padding(.vertical, 8)
         .foregroundStyle(.white)
+    }
+
+    private func unratedFilterButton(compact: Bool) -> some View {
+        let active = model.showUnratedOnly
+        return Button {
+            toggleUnratedOnly()
+        } label: {
+            HStack(spacing: 4) {
+                Image(
+                    systemName: active
+                        ? "line.3.horizontal.decrease.circle.fill"
+                        : "line.3.horizontal.decrease.circle"
+                )
+                if !compact {
+                    Text("Unrated")
+                        .font(.caption.bold())
+                }
+            }
+            .foregroundStyle(active ? .black : .white)
+            .padding(.horizontal, 10)
+            .frame(minWidth: compact ? 44 : nil, minHeight: compact ? 36 : 30)
+            .background(
+                active ? Color.yellow : Color.white.opacity(0.14),
+                in: Capsule()
+            )
+        }
+        .accessibilityIdentifier("pagerUnratedFilterButton")
+        .accessibilityLabel(active ? "Showing unrated photos only" : "Show unrated photos only")
     }
 
     // MARK: - Pager
@@ -628,7 +691,13 @@ struct PagerView: View {
     private func undoButton(compact: Bool) -> some View {
         Button {
             if let assetID = model.undo() {
-                go(to: assetID)
+                showsCompletion = false
+                let orderChanged = model.order != lastReconciledOrder
+                reconcileIfNeeded(to: model.order)
+                if model.order.location(of: assetID) != nil {
+                    go(to: assetID, animateWithinStack: !orderChanged)
+                }
+                focusLoader()
             }
         } label: {
             // Same capsule language as the rating buttons.
@@ -681,9 +750,22 @@ struct PagerView: View {
                 // Unrank: tapping the active rating clears back to undecided,
                 // staying on the photo.
                 model.setVerdict(nil, for: asset)
+                reconcileIfNeeded(to: model.order)
             } else {
+                let preOrder = model.order
+                let next = preOrder.advance(
+                    from: asset.id,
+                    isUndecided: { $0 != asset.id && isUndecided(id: $0) }
+                )
                 model.setVerdict(verdict, for: asset)
-                advance()
+                let orderChanged = model.order != lastReconciledOrder
+                reconcileIfNeeded(to: model.order)
+                if allDecided {
+                    withAnimation { showsCompletion = true }
+                } else if let next, model.order.location(of: next) != nil {
+                    go(to: next, animateWithinStack: !orderChanged)
+                }
+                focusLoader()
             }
         } label: {
             // Selected state is unmistakable: solid fill, white glyph + ring,
@@ -717,23 +799,27 @@ struct PagerView: View {
         model.item(withID: id).map(isUndecided) ?? false
     }
 
-    /// Down the burst, then the next stack; past the end, the first
-    /// undecided photo. The done card only once everything is decided.
-    private func advance() {
-        guard !allDecided else { return withAnimation { showsCompletion = true } }
-        guard let current = currentAsset,
-            let next = model.order.advance(from: current.id, isUndecided: isUndecided(id:))
-        else { return }
-        go(to: next)
-    }
-
-    /// After deciding a whole burst: on to the next stack.
-    private func advanceToNextStack() {
-        guard !allDecided else { return withAnimation { showsCompletion = true } }
-        guard let current = currentAsset,
-            let next = model.order.advanceToNextStack(from: current.id, isUndecided: isUndecided(id:))
-        else { return }
-        go(to: next)
+    private func applyBurstDecision(_ changes: [(item: CullItem, verdict: Verdict?)]) {
+        guard let current = currentAsset else { return }
+        let preOrder = model.order
+        let decidedIDs = Set(
+            changes.compactMap { change in
+                (change.verdict == .keep || change.verdict == .reject) ? change.item.id : nil
+            }
+        )
+        let next = preOrder.advanceToNextStack(
+            from: current.id,
+            isUndecided: { !decidedIDs.contains($0) && isUndecided(id: $0) }
+        )
+        model.setVerdicts(changes)
+        let orderChanged = model.order != lastReconciledOrder
+        reconcileIfNeeded(to: model.order)
+        if allDecided {
+            withAnimation { showsCompletion = true }
+        } else if let next, model.order.location(of: next) != nil {
+            go(to: next, animateWithinStack: !orderChanged)
+        }
+        focusLoader()
     }
 
     /// "Keep this one": keeps the visible frame, rejects every other frame
@@ -743,8 +829,7 @@ struct PagerView: View {
         let changes = currentStackItems.map {
             (item: $0, verdict: Verdict?.some($0.id == current.id ? .keep : .reject))
         }
-        model.setVerdicts(changes)  // one undo step
-        advanceToNextStack()
+        applyBurstDecision(changes)
     }
 
     /// Rejects every frame of the burst you haven't kept (all of them if
@@ -754,8 +839,7 @@ struct PagerView: View {
             currentStackItems
             .filter { model.verdict(for: $0) != .keep }
             .map { (item: $0, verdict: Verdict?.some(.reject)) }
-        model.setVerdicts(changes)
-        advanceToNextStack()
+        applyBurstDecision(changes)
     }
 
     /// The frame we'd bet on (a hint, never a selection).

@@ -160,6 +160,144 @@ final class PagerSimulationTests: XCTestCase {
         assertSettled(&sim, "recovered after Wi-Fi preview arrival")
     }
 
+    func testUnratedOnlyFilterRatesThroughBurstsUndoesAndCompletesCleanly() {
+        var sim = PagerSimulator(stackSizes: [1, 3, 2, 1])
+        let initialFlat = sim.order.flat
+        // Rate the first photo, then turn on Unrated Only while viewing frame 2.
+        sim.rate()
+        XCTAssertEqual(sim.current, initialFlat[1])
+        sim.setUnratedOnly(true)
+        XCTAssertEqual(sim.order.flat.count, initialFlat.count - 1)
+        XCTAssertFalse(sim.order.flat.contains(initialFlat[0]))
+        XCTAssertEqual(sim.current, initialFlat[1])
+        assertHealthy(sim, "toggled unratedOnly on")
+
+        // Rate consecutive frames inside the 3-frame burst down to 1 frame (singleton) and beyond.
+        sim.rate()
+        XCTAssertEqual(sim.current, initialFlat[2])
+        assertHealthy(sim, "2 left in burst")
+
+        sim.rate()
+        XCTAssertEqual(sim.current, initialFlat[3])
+        XCTAssertFalse(sim.currentStack!.isBurst)  // sole survivor becomes singleton cleanly
+        assertHealthy(sim, "1 left in burst")
+
+        // Undo brings the sibling back and reforms the burst stack on screen.
+        sim.undo()
+        XCTAssertEqual(sim.current, initialFlat[2])
+        XCTAssertTrue(sim.currentStack!.isBurst)
+        assertHealthy(sim, "undone back into burst")
+
+        // Rate all remaining photos until 0 unrated remain.
+        while !sim.order.flat.isEmpty {
+            sim.rate()
+            assertHealthy(sim, "draining unrated")
+        }
+        XCTAssertTrue(sim.order.stacks.isEmpty)
+        XCTAssertNil(sim.current)
+
+        // Undo from empty restores the last rated photo; turning filter off shows all 7.
+        sim.undo()
+        XCTAssertEqual(sim.order.flat.count, 1)
+        XCTAssertNotNil(sim.current)
+        assertSettled(&sim, "undone from empty")
+
+        sim.setUnratedOnly(false)
+        XCTAssertEqual(sim.order.flat.count, initialFlat.count)
+        assertSettled(&sim, "toggled unratedOnly off")
+    }
+
+    func testRandomSessionsWithUnratedFilterKeepEveryInvariant() {
+        for seed in 1...200 {
+            var rng = SplitMix64(seed: UInt64(10_000 + seed))
+            let sizes = (0..<Int.random(in: 3...8, using: &rng)).map { _ in
+                Bool.random(using: &rng) ? 1 : Int.random(in: 2...14, using: &rng)
+            }
+            var sim = PagerSimulator(stackSizes: sizes, allReady: Bool.random(using: &rng))
+            sim.setUnratedOnly(Bool.random(using: &rng))
+            var log: [String] = []
+            for step in 0..<250 {
+                let action = Int.random(in: 0..<100, using: &rng)
+                switch action {
+                case 0..<16:
+                    let d = Bool.random(using: &rng) ? 1 : -1
+                    log.append("swipe \(d)")
+                    sim.swipe(by: d)
+                case 16..<30:
+                    let d = Bool.random(using: &rng) ? 1 : -1
+                    let rebuilt = Int.random(in: 0..<3, using: &rng) == 0
+                    let first = Bool.random(using: &rng)
+                    log.append("page \(d) rebuilt:\(rebuilt) appearsFirst:\(first)")
+                    sim.page(by: d, rebuilt: rebuilt, appearsFirst: first)
+                case 30..<44:
+                    log.append("rate")
+                    sim.rate()
+                case 44..<48:
+                    log.append("rejectBurst")
+                    sim.rejectBurst()
+                case 48..<55:
+                    log.append("undo")
+                    sim.undo()
+                case 55..<61:
+                    let next = !sim.unratedOnly
+                    log.append("unratedOnly \(next)")
+                    sim.setUnratedOnly(next)
+                case 61..<65:
+                    if let burst = sim.order.stacks.filter(\.isBurst).randomElement(using: &rng),
+                        let best = burst.memberIDs.randomElement(using: &rng)
+                    {
+                        log.append("rerank \(burst.id) → \(best)")
+                        sim.rerank(burst: burst.id, best: best)
+                    }
+                case 65..<67:
+                    let settings = OrderSettings(
+                        direction: Bool.random(using: &rng) ? .newestFirst : .oldestFirst,
+                        bestFirst: Bool.random(using: &rng))
+                    log.append("sort \(settings)")
+                    sim.setSettings(settings)
+                case 67..<84:
+                    if !sim.outstanding.isEmpty {
+                        let i = Int.random(in: 0..<sim.outstanding.count, using: &rng)
+                        let fail = Int.random(in: 0..<20, using: &rng) == 0
+                        log.append("deliver \(sim.outstanding[i].key) fail:\(fail)")
+                        sim.deliver(at: i, fail: fail)
+                    }
+                case 84..<90:
+                    if let id = sim.photos.randomElement(using: &rng)?.id {
+                        log.append("ready \(id)")
+                        sim.becomeReady(id)
+                    }
+                case 90..<96:
+                    if let stackID = sim.scrolling.keys.sorted().randomElement(using: &rng) {
+                        log.append("land \(stackID)")
+                        sim.landScroll(in: stackID)
+                    }
+                case 96..<98:
+                    log.append("clock")
+                    sim.advanceClock(1)
+                default:
+                    if let id = sim.order.flat.randomElement(using: &rng) {
+                        log.append("open \(id)")
+                        sim.open(at: id)
+                    }
+                }
+                let problems = sim.violations()
+                if !problems.isEmpty {
+                    XCTFail(
+                        "unrated seed \(seed) step \(step): \(problems.joined(separator: "; "))\n"
+                            + "stacks \(sizes)\nlast actions: \(log.suffix(12).joined(separator: " | "))")
+                    break
+                }
+            }
+            sim.settle()
+            let settled = sim.settledViolations()
+            XCTAssertTrue(
+                settled.isEmpty,
+                "unrated seed \(seed) settled: \(settled.joined(separator: "; "))\n"
+                    + "last actions: \(log.suffix(12).joined(separator: " | "))")
+        }
+    }
+
     // MARK: Randomized sessions
 
     func testRandomSessionsKeepEveryInvariant() {

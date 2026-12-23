@@ -56,6 +56,22 @@ def main():
         for i in range(24):
             scene = runners if i % 2 == 0 else sunset
             shots.append(dict(scene, name=f"DSC0{n}.ARW", created_ms=base + 7_200_000 + i * 100)); n += 1
+    if "--count" in sys.argv:
+        target = int(sys.argv[sys.argv.index("--count") + 1])
+        shots = []
+        t_ms = base
+        idx = 1
+        scenes = [runners, runners, runners, sunset, runners, portrait]
+        while len(shots) < target:
+            remaining = target - len(shots)
+            # Mix realistic 10fps bursts (3-6 frames) and single shots across 61MP A7RV scenes.
+            burst_len = min(remaining, 4 if (idx % 5 == 0) else (3 if (idx % 7 == 0) else 1))
+            scene = scenes[idx % len(scenes)]
+            ext = "JPG" if scene is portrait else "ARW"
+            for b in range(burst_len):
+                shots.append(dict(scene, name=f"DSC{len(shots) + 1:05d}.{ext}", created_ms=t_ms + b * 110))
+            t_ms += burst_len * 110 + 15_000
+            idx += 1
     with open(f"{card}/card.json", "w") as f:
         json.dump(shots, f, indent=1)
     print(f"{len(shots)} shots in {card}/card.json")

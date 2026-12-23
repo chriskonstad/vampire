@@ -101,6 +101,8 @@ struct SessionView: View {
         Group {
             if model.isCameraSession && model.items.isEmpty {
                 CameraConnectPanel(camera: model.camera)
+            } else if model.showUnratedOnly && model.orderedItems.isEmpty && !model.items.isEmpty {
+                allRatedFilterPlaceholder
             } else {
                 GridView(
                     pagerIndex: $pagerIndex,
@@ -123,6 +125,27 @@ struct SessionView: View {
                 startPhotoID: model.orderedItems.indices.contains(index) ? model.orderedItems[index].id : nil,
                 order: model.order, provider: model.imageProvider)
         }
+    }
+
+    private var allRatedFilterPlaceholder: some View {
+        let counts = model.verdictCounts
+        return VStack(spacing: 16) {
+            Image(systemName: "checkmark.seal.fill")
+                .font(.system(size: 44))
+                .foregroundStyle(.green)
+            Text("No unrated photos left")
+                .font(.title3.bold())
+            Text(
+                "^[\(counts[.keep, default: 0]) keep](inflect: true), ^[\(counts[.reject, default: 0]) reject](inflect: true)."
+            )
+            .foregroundStyle(.secondary)
+            Button("Show All Photos") {
+                model.showUnratedOnly = false
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.black)
     }
 
     @ToolbarContentBuilder
@@ -198,6 +221,15 @@ struct SessionView: View {
             ) {
                 Label("Best Frame First in Bursts", systemImage: "star")
             }
+            Divider()
+            Toggle(
+                isOn: Binding(
+                    get: { model.showUnratedOnly },
+                    set: { model.showUnratedOnly = $0 }
+                )
+            ) {
+                Label("Unrated Photos Only", systemImage: "line.3.horizontal.decrease.circle")
+            }
         } label: {
             Label("Sort", systemImage: "arrow.up.arrow.down")
         }
@@ -228,12 +260,15 @@ struct SessionView: View {
                 }
                 .transition(.opacity)
             }
-            HStack(spacing: 24) {
+            HStack(spacing: 20) {
                 Label("\(counts[.keep, default: 0])", systemImage: "heart.fill")
                     .foregroundStyle(.green)
                 Label("\(counts[.reject, default: 0])", systemImage: "xmark.bin.fill")
                     .foregroundStyle(.red)
                 Spacer()
+                if !model.items.isEmpty {
+                    unratedToggleButton
+                }
             }
             .font(.title3.bold())
             .monospacedDigit()
@@ -243,6 +278,32 @@ struct SessionView: View {
         .padding(.vertical, 10)
         .background(.thinMaterial)
         .animation(.default, value: progress.done < progress.total)
+    }
+
+    private var unratedToggleButton: some View {
+        let active = model.showUnratedOnly
+        return Button {
+            model.showUnratedOnly.toggle()
+        } label: {
+            Label(
+                "\(model.unratedCount) Unrated",
+                systemImage: active
+                    ? "line.3.horizontal.decrease.circle.fill"
+                    : "line.3.horizontal.decrease.circle"
+            )
+            .font(.subheadline.bold())
+            .monospacedDigit()
+            .foregroundStyle(active ? .black : .primary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                active ? AnyShapeStyle(.yellow) : AnyShapeStyle(.white.opacity(0.14)),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("gridUnratedFilterButton")
+        .accessibilityLabel(active ? "Showing unrated photos only" : "Show unrated photos only")
     }
 
     private func runApply() async {

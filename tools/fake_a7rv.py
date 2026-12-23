@@ -61,14 +61,25 @@ class Card:
         with open(os.path.join(root, "card.json")) as f:
             self.shots = json.load(f)
         self.shots.sort(key=lambda s: s["created_ms"])
+        self._by_cid = {}
+        self._size_cache = {}
         for i, shot in enumerate(self.shots):
-            shot["cid"] = 0x20001 + i
+            cid = 0x20001 + i
+            shot["cid"] = cid
+            self._by_cid[cid] = shot
 
     def path(self, name):
         return os.path.join(self.root, name) if not os.path.isabs(name) else name
 
+    def size(self, source_path):
+        sz = self._size_cache.get(source_path)
+        if sz is None:
+            sz = os.path.getsize(source_path)
+            self._size_cache[source_path] = sz
+        return sz
+
     def by_cid(self, cid):
-        return next((s for s in self.shots if s["cid"] == cid), None)
+        return self._by_cid.get(cid)
 
     def contents_list(self, cursor):
         page = [s for s in self.shots if s["created_ms"] > cursor][:100]
@@ -84,7 +95,7 @@ class Card:
             out += struct.pack("<I", 0)  # shot marks
             out += struct.pack("<I", 1)  # one file
             out += struct.pack("<HH", 1, 0) + struct.pack("<I", len(path)) + path
-            out += struct.pack("<IQ", int(s["format"], 16), os.path.getsize(source))
+            out += struct.pack("<IQ", int(s["format"], 16), self.size(source))
             out += b"\0" * 32  # UMID
             out += struct.pack("<III", 1, s["width"], s["height"])
             out += struct.pack("<II", 0, 0)  # no video/audio params

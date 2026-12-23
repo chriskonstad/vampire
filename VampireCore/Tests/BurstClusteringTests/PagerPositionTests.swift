@@ -139,4 +139,52 @@ final class PagerPositionTests: XCTestCase {
         XCTAssertEqual(position.currentPhotoID(in: flipped), "b3")
         XCTAssertEqual(position.pendingPhotoID(inStack: "b1"), "b3")
     }
+
+    func testReconcileAdvancesToNextSurvivingPhotoWhenFilteredOut() {
+        // Stacks (newest first): c | burst b3 b2 b1 | a
+        // Viewing rated b3 & b2 when "Unrated Only" turns on (leaving c, b1, a):
+        // must land on b1 (the next surviving photo), NOT snap back to stack 0 ("c").
+        var position = PagerPosition(photoID: "b3", in: order, now: t0)
+        let unrated = CullOrder(
+            photos: [("a", t0), ("b1", t0 + 10), ("c", t0 + 20)],
+            bursts: [("b1", ["b1", "b2", "b3"])], settings: .init(direction: .newestFirst, bestFirst: false))
+        position.reconcile(from: order, to: unrated, now: t0 + 1)
+        XCTAssertEqual(position.stackID, "b1")
+        XCTAssertEqual(position.currentPhotoID(in: unrated), "b1")
+    }
+
+    func testReconcileMidBurstFilteredOutLandsOnNextBurstMember() {
+        // Viewing b2 mid-burst when b2 alone is filtered out (leaving b3, b1):
+        // lands on b1 (member index 1 of stack "b1") rather than snapping to b3.
+        var position = PagerPosition(photoID: "b3", in: order, now: t0)
+        position.reportShown("b2", inStack: "b1", now: t0)
+        let withoutB2 = CullOrder(
+            photos: [("a", t0), ("b1", t0 + 10), ("b3", t0 + 10.2), ("c", t0 + 20)],
+            bursts: [("b1", ["b1", "b2", "b3"])], settings: .init(direction: .newestFirst, bestFirst: false))
+        position.reconcile(from: order, to: withoutB2, now: t0 + 1)
+        XCTAssertEqual(position.stackID, "b1")
+        XCTAssertEqual(position.currentPhotoID(in: withoutB2), "b1")
+        XCTAssertEqual(position.pendingPhotoID(inStack: "b1"), "b1")
+    }
+
+    func testReconcileTailFilteredOutAndEmptyToRestored() {
+        // Viewing tail photo "a" when "a" is filtered out: lands on nearest
+        // preceding survivor "b1", not stack 0 ("c").
+        var position = PagerPosition(photoID: "a", in: order, now: t0)
+        let withoutA = CullOrder(
+            photos: [("b1", t0 + 10), ("b2", t0 + 10.1), ("b3", t0 + 10.2), ("c", t0 + 20)],
+            bursts: [("b1", ["b1", "b2", "b3"])], settings: .init(direction: .newestFirst, bestFirst: false))
+        position.reconcile(from: order, to: withoutA, now: t0 + 1)
+        XCTAssertEqual(position.currentPhotoID(in: withoutA), "b1")
+        XCTAssertEqual(position.pendingPhotoID(inStack: "b1"), "b1")
+
+        // All photos filtered out (0 unrated left), then filter turned back off:
+        position.reconcile(from: withoutA, to: .empty, now: t0 + 2)
+        XCTAssertEqual(position.stackID, "")
+        XCTAssertNil(position.currentPhotoID(in: .empty))
+
+        position.reconcile(from: .empty, to: order, now: t0 + 3)
+        XCTAssertEqual(position.stackID, "c")
+        XCTAssertEqual(position.currentPhotoID(in: order), "c")
+    }
 }

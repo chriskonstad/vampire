@@ -33,6 +33,8 @@ struct PagerSimulator {
     private(set) var loader = Loader()
     private(set) var now = Date(timeIntervalSince1970: 0)
     private(set) var verdicts: [String: Bool] = [:]  // decided?
+    private(set) var unratedOnly = false
+    private var history: [[String]] = []
 
     /// The frame each built burst page's scroll view shows. No entry = the
     /// page isn't built (it'll show its top when it is).
@@ -105,6 +107,7 @@ struct PagerSimulator {
     /// destination page; `appearsFirst`: the page builds mid-swipe, before
     /// the selection change is handled (the usual order).
     mutating func page(by delta: Int, rebuilt: Bool = false, appearsFirst: Bool = true) {
+        guard !order.stacks.isEmpty else { return }
         let index = order.stackIndex(ofStack: position.stackID) ?? 0
         let target = min(max(index + delta, 0), order.stacks.count - 1)
         guard target != index else { return }
@@ -123,19 +126,46 @@ struct PagerSimulator {
     /// Rates the current photo and advances (PagerView.ratingButton).
     mutating func rate() {
         guard let current else { return }
+        let preOrder = order
+        let next = preOrder.advance(from: current, isUndecided: { $0 != current && self.verdicts[$0] == nil })
         verdicts[current] = true
-        if let next = order.advance(from: current, isUndecided: { self.verdicts[$0] == nil }) { go(to: next) }
+        history.append([current])
+        if unratedOnly { rebuildOrder(pinning: true) }
+        if let next, order.location(of: next) != nil { go(to: next) }
         focusLoader()
     }
 
     /// Rejects the rest of the burst and moves on (PagerView.rejectBurst).
     mutating func rejectBurst() {
         guard let stack = currentStack, let current else { return }
-        for id in stack.memberIDs { verdicts[id] = true }
-        if let next = order.advanceToNextStack(from: current, isUndecided: { self.verdicts[$0] == nil }) {
-            go(to: next)
-        }
+        let preOrder = order
+        let newlyDecided = stack.memberIDs.filter { verdicts[$0] == nil }
+        let decidedSet = Set(newlyDecided)
+        let next = preOrder.advanceToNextStack(
+            from: current,
+            isUndecided: { !decidedSet.contains($0) && self.verdicts[$0] == nil }
+        )
+        for id in newlyDecided { verdicts[id] = true }
+        if !newlyDecided.isEmpty { history.append(newlyDecided) }
+        if unratedOnly { rebuildOrder(pinning: true) }
+        if let next, order.location(of: next) != nil { go(to: next) }
         focusLoader()
+    }
+
+    /// Undoes the most recent rating / burst decision (PagerView.undoButton).
+    mutating func undo() {
+        guard let batch = history.popLast() else { return }
+        for id in batch { verdicts[id] = nil }
+        if unratedOnly { rebuildOrder(pinning: true) }
+        if let target = batch.first, order.location(of: target) != nil { go(to: target) }
+        focusLoader()
+    }
+
+    /// Toggles the optional "Unrated Only" culling filter.
+    mutating func setUnratedOnly(_ enabled: Bool) {
+        guard unratedOnly != enabled else { return }
+        unratedOnly = enabled
+        rebuildOrder(pinning: false)
     }
 
     /// New signals re-rank a burst (AppModel.rebuildOrder, pinning the
@@ -220,18 +250,45 @@ struct PagerSimulator {
     private mutating func rebuildOrder(pinning: Bool) {
         let old = order
         let pinned = pinning ? current.flatMap { order.stack(containing: $0) } : nil
+        let visible =
+            unratedOnly
+            ? photos.compactMap { verdicts[$0.id] == nil ? ($0.id, Date?.some($0.date)) : nil }
+            : photos.map { ($0.id, Date?.some($0.date)) }
         order = CullOrder(
-            photos: photos.map { ($0.id, $0.date) }, bursts: bursts,
+            photos: visible, bursts: bursts,
             settings: settings, best: best, pinned: pinned)
-        for stackID in position.reconcile(from: old, to: order) {
+        let reordered = position.reconcile(from: old, to: order, now: now)
+        for stackID in reordered {
             // PagerView.topResets: built pages scroll back to their top.
             if viewShown[stackID] != nil, let top = stack(ofStackID: stackID)?.memberIDs.first {
                 scrolling[stackID] = nil
                 show(top, in: stackID)
             }
         }
-        if !pinning {
-            // A re-sort while open re-lays every page out.
+        if pinning {
+            // Built burst pages whose visible frame was filtered out slide the
+            // next remaining frame into that scroll slot; bursts that shrank
+            // to singletons or vanished tear down their burst scroll view.
+            for (stackID, oldShown) in Array(viewShown) {
+                guard let newStack = stack(ofStackID: stackID), newStack.isBurst else {
+                    viewShown[stackID] = nil
+                    scrolling[stackID] = nil
+                    continue
+                }
+                if !newStack.memberIDs.contains(oldShown) {
+                    let oldIdx =
+                        old.stackIndex(ofStack: stackID)
+                        .flatMap { old.stacks[$0].memberIDs.firstIndex(of: oldShown) } ?? 0
+                    let clamped = newStack.memberIDs[min(oldIdx, newStack.memberIDs.count - 1)]
+                    show(clamped, in: stackID)
+                }
+            }
+            appear(position.stackID)
+            if let pending = position.pendingPhotoID(inStack: position.stackID) {
+                scrolling[position.stackID] = pending
+            }
+        } else {
+            // A re-sort or filter toggle while open re-lays every page out.
             viewShown = [:]
             scrolling = [:]
             appear(position.stackID)
@@ -257,9 +314,17 @@ struct PagerSimulator {
 
     /// Problems with the current state; empty when healthy.
     func violations() -> [String] {
+        if unratedOnly && order.stacks.isEmpty {
+            return verdicts.count == photos.count
+                ? []
+                : ["unratedOnly order empty with \(photos.count - verdicts.count) unrated left"]
+        }
         var problems: [String] = []
         guard let stack = currentStack else { return ["no current stack \(position.stackID)"] }
         guard let current else { return ["no current photo"] }
+        if unratedOnly && verdicts[current] != nil {
+            problems.append("current \(current) is already rated in unratedOnly mode")
+        }
         if !stack.memberIDs.contains(current) { problems.append("current \(current) not in its stack") }
         if !loader.window.contains(current) { problems.append("current \(current) outside the loader window") }
         if loader.image(for: current) == nil, !loader.isInFlight(current), !loader.isQueued(current),
@@ -281,6 +346,9 @@ struct PagerSimulator {
 
     /// After `settle()`: everything in reach is loaded for real.
     func settledViolations() -> [String] {
+        if unratedOnly && order.stacks.isEmpty {
+            return verdicts.count == photos.count ? [] : violations()
+        }
         var problems = violations()
         for key in loader.window where !loader.hasFullImage(for: key) {
             problems.append("\(key) in reach but not loaded after settling")

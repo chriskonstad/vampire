@@ -74,7 +74,7 @@ public struct PagerPosition: Equatable, Sendable {
     /// The user paged sideways (the TabView's selection changed). Leaving
     /// a stack mid-burst remembers the frame; coming back lands on it.
     public mutating func pageChanged(to stackID: String, in order: CullOrder, now: Date = Date()) {
-        guard stackID != self.stackID else { return }
+        guard stackID != self.stackID, order.stackIndex(ofStack: stackID) != nil else { return }
         if let left = currentPhotoID(in: order) { resume[self.stackID] = left }
         self.stackID = stackID
         if pending?.stackID != stackID { pending = nil }
@@ -125,6 +125,34 @@ public struct PagerPosition: Equatable, Sendable {
             if currentPhotoID(in: order) != photoID {
                 pending = Pending(stackID: stack.id, photoID: photoID, since: now)
             }
+        } else if let photoID {
+            // The active photo left `order` (e.g. rated while "Unrated Only" is
+            // on, or toggled "Unrated Only" while viewing a rated photo, or
+            // removed from a card): land on the next surviving photo ahead, or
+            // the nearest surviving neighbor behind if at the tail.
+            let oldFlatIndex = previous.flatIndex(of: photoID) ?? 0
+            let nextForward =
+                oldFlatIndex + 1 < previous.flat.count
+                ? previous.flat[(oldFlatIndex + 1)...].first { order.location(of: $0) != nil }
+                : nil
+            let nextBackward =
+                oldFlatIndex > 0
+                ? previous.flat[..<oldFlatIndex].last { order.location(of: $0) != nil }
+                : nil
+            if let survivor = nextForward ?? nextBackward ?? order.flat.first,
+                let stack = order.stack(containing: survivor)
+            {
+                stackID = stack.id
+                if let s = shown[stack.id], !stack.memberIDs.contains(s) { shown[stack.id] = nil }
+                if currentPhotoID(in: order) != survivor {
+                    pending = Pending(stackID: stack.id, photoID: survivor, since: now)
+                } else {
+                    pending = nil
+                }
+            } else {
+                stackID = ""
+                pending = nil
+            }
         } else if order.stackIndex(ofStack: stackID) == nil {
             stackID = order.stacks.first?.id ?? ""
             if pending?.stackID != stackID { pending = nil }
@@ -139,8 +167,14 @@ public struct PagerPosition: Equatable, Sendable {
             resume[stack.id] = nil
             if pending?.stackID == stack.id { pending = nil }
         }
-        shown = shown.filter { order.stackIndex(ofStack: $0.key) != nil }
-        resume = resume.filter { order.stackIndex(ofStack: $0.key) != nil }
+        shown = shown.filter { key, value in
+            guard let index = order.stackIndex(ofStack: key) else { return false }
+            return order.stacks[index].memberIDs.contains(value)
+        }
+        resume = resume.filter { key, value in
+            guard let index = order.stackIndex(ofStack: key) else { return false }
+            return order.stacks[index].memberIDs.contains(value)
+        }
         return reordered
     }
 }

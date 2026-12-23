@@ -56,6 +56,28 @@ final class AppModel {
         }
     }
 
+    /// Optional culling filter: hide kept/rejected photos so only undecided
+    /// photos remain in the grid and pager.
+    var showUnratedOnly = false {
+        didSet {
+            guard showUnratedOnly != oldValue else { return }
+            if currentSession != nil {
+                rebuildOrder(pinning: false, force: true)
+            }
+        }
+    }
+
+    /// Photos in the open session without a keep/reject decision.
+    var unratedCount: Int {
+        let decided = verdictCounts[.keep, default: 0] + verdictCounts[.reject, default: 0]
+        return max(0, items.count - decided)
+    }
+
+    func isUnratedID(_ id: String) -> Bool {
+        let verdict = intentLog.verdict(for: id)
+        return verdict != .keep && verdict != .reject
+    }
+
     private static var savedOrderSettings: OrderSettings {
         UserDefaults.standard.data(forKey: "order.settings")
             .flatMap { try? JSONDecoder().decode(OrderSettings.self, from: $0) } ?? OrderSettings()
@@ -205,6 +227,7 @@ final class AppModel {
         pendingIndexBatch.removeAll()
         pendingProgress = nil
         currentSession = nil
+        showUnratedOnly = false
         items = []
         index = [:]
         burstGroups = []
@@ -370,8 +393,12 @@ final class AppModel {
         var best: [String: String] = [:]
         for burst in bursts { best[burst.id] = bestMemberID(among: burst.assetIDs) }
         let pinned = pinning ? pagerAnchorID.flatMap { order.stack(containing: $0) } : nil
+        let visiblePhotos: [(id: String, date: Date?)] =
+            showUnratedOnly
+            ? items.compactMap { isUnratedID($0.id) ? ($0.id, $0.creationDate) : nil }
+            : items.map { ($0.id, $0.creationDate) }
         let newOrder = CullOrder(
-            photos: items.map { ($0.id, $0.creationDate) },
+            photos: visiblePhotos,
             bursts: bursts.map { ($0.id, $0.assetIDs) },
             settings: orderSettings, best: best, pinned: pinned)
         if force || newOrder != order {
@@ -408,12 +435,14 @@ final class AppModel {
     func setVerdict(_ verdict: Verdict?, for item: CullItem) {
         intentLog.set(verdict, for: item.id)
         refreshVerdictState()
+        if showUnratedOnly { rebuildOrder(pinning: true) }
     }
 
     /// Several decisions as one undo step (a whole burst at once).
     func setVerdicts(_ changes: [(item: CullItem, verdict: Verdict?)]) {
         intentLog.set(changes.map { (assetID: $0.item.id, verdict: $0.verdict) })
         refreshVerdictState()
+        if showUnratedOnly { rebuildOrder(pinning: true) }
     }
 
     func verdict(for item: CullItem) -> Verdict? {
@@ -425,6 +454,7 @@ final class AppModel {
     func undo() -> String? {
         let assetID = intentLog.undo()
         refreshVerdictState()
+        if showUnratedOnly { rebuildOrder(pinning: true) }
         return assetID
     }
 
@@ -432,6 +462,7 @@ final class AppModel {
     func redo() -> String? {
         let assetID = intentLog.redo()
         refreshVerdictState()
+        if showUnratedOnly { rebuildOrder(pinning: true) }
         return assetID
     }
 
