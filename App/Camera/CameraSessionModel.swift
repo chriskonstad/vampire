@@ -22,13 +22,14 @@ final class CameraSessionModel {
 
     private(set) var phase: Phase = .disconnected
     private(set) var photos: [CameraPhoto] = []
-    private var photosByIndexID: [String: CameraPhoto] = [:]
+    @ObservationIgnored private var photosByIndexID: [String: CameraPhoto] = [:]
     @ObservationIgnored private let thumbnailMemoryCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 400
         return c
     }()
     @ObservationIgnored private var previews: [String: URL] = [:]
+    @ObservationIgnored private var liveCachedCount = 0
     private(set) var cachedCount = 0
     private(set) var importProgress: (done: Int, total: Int)?
     private(set) var importFileFraction: Double = 0
@@ -55,6 +56,13 @@ final class CameraSessionModel {
         return photos.filter { keeps.contains($0.indexID) && !imported.contains($0.indexID) }
     }
 
+    var pendingImportCount: Int {
+        guard let keeps = keeperIDs?(), !keeps.isEmpty else { return 0 }
+        var total = 0
+        for id in keeps where photosByIndexID[id] != nil && !imported.contains(id) { total += 1 }
+        return total
+    }
+
     func photo(forIndexID id: String) -> CameraPhoto? { photosByIndexID[id] }
     /// Sony's small thumbnail if recently fetched (no disk access).
     func memoryThumbnail(forIndexID id: String) -> UIImage? {
@@ -79,27 +87,22 @@ final class CameraSessionModel {
         return total
     }
 
-    /// A cached preview couldn't be read (iOS purged Caches): forget it so
-    /// the prefetcher fetches it again.
     func previewMissing(indexID id: String) {
         let had = previews.removeValue(forKey: id) != nil || previewsOnDisk.remove(id) != nil
-        if had, photosByIndexID[id] != nil { cachedCount = max(0, cachedCount - 1) }
+        if had, photosByIndexID[id] != nil {
+            liveCachedCount = max(0, liveCachedCount - 1)
+            cachedCount = liveCachedCount
+        }
         if isConnected, prefetchTask == nil { startPrefetch() }
     }
 
-    /// Index IDs with files in the on-disk cache (inventoried at launch).
-    private var previewsOnDisk: Set<String>
+    @ObservationIgnored private var previewsOnDisk: Set<String>
     @ObservationIgnored private var thumbnailsOnDisk: Set<String>
-
     private var client: SonyCameraClient?
-    /// Identifies the live client so a late drop signal from an old one
-    /// can't knock down its replacement.
     private var clientToken = UUID()
     private var prefetchTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var importTask: Task<Void, Never>?
-    /// The user asked to be connected (vs. explicitly disconnected): drives
-    /// auto-reconnect.
     private var wantsLink = false
     private let cache = CameraFrameCache.shared
 
@@ -462,12 +465,10 @@ final class CameraSessionModel {
     private func recomputeCachedCount() {
         var count = 0
         for p in photos where previews[p.indexID] != nil || previewsOnDisk.contains(p.indexID) { count += 1 }
+        liveCachedCount = count
         cachedCount = count
     }
 
-    /// Shots that left the card: drop their imported marker and cached
-    /// pixels. (The session knows these even after a relaunch, when this
-    /// model hasn't seen an earlier listing to diff against.)
     func forgetShots(_ ids: some Sequence<String>) {
         imported.subtract(ids)
         forgetFiles(ids)
@@ -484,10 +485,6 @@ final class CameraSessionModel {
         recomputeCachedCount()
     }
 
-    /// The connection died mid-operation: keep everything cached, drop to
-    /// offline so the UI says so, and let the user (or foregrounding) retry.
-    /// The old session is closed for real — a half-open one keeps the camera
-    /// "remotely operating" and makes it refuse the reconnect.
     private func lostConnection(_ error: Error) {
         guard isConnected else { return }
         record("connection lost: \(error) — culling continues from cache")
@@ -499,16 +496,11 @@ final class CameraSessionModel {
         startAutoReconnect()
     }
 
-    /// The transport noticed the link die on its own (keepalive, camera off)
-    /// while nothing was in flight.
     private func linkDropped(token: UUID) {
         guard token == clientToken else { return }
         lostConnection(PTPTransport.TransportError.notConnected)
     }
 
-    /// Keeps trying to get the camera back while the user wants a link —
-    /// so switching the camera back on just works, and a paused import
-    /// resumes by itself.
     private func startAutoReconnect() {
         guard wantsLink, reconnectTask == nil else { return }
         isReconnecting = true
@@ -522,10 +514,6 @@ final class CameraSessionModel {
                 try? await Task.sleep(for: .seconds(2))
                 guard wantsLink, !isConnected, !Task.isCancelled else { break }
                 if case .connecting = phase { continue }
-                // A ~1s probe first: a full connect attempt against a camera
-                // that's off waits out 20s timeouts, which delayed noticing
-                // it come back. Every third miss, rescan: on home Wi-Fi the
-                // camera may come back on a different DHCP address.
                 let ok: Bool
                 if let host = await reachableCamera() {
                     cameraIP = host
@@ -579,11 +567,12 @@ final class CameraSessionModel {
                 var activeWorkers = 0
                 var inFlight = Set<String>()
                 var failed = Set<String>()
-                var unnotifiedThumbs = 0
+                var unnotifiedImages = 0
 
-                @MainActor func flushThumbs() {
-                    if unnotifiedThumbs > 0 {
-                        unnotifiedThumbs = 0
+                @MainActor func flushImages() {
+                    if cachedCount != liveCachedCount { cachedCount = liveCachedCount }
+                    if unnotifiedImages > 0 {
+                        unnotifiedImages = 0
                         onImagesChanged?()
                     }
                 }
@@ -593,6 +582,8 @@ final class CameraSessionModel {
                     switch outcome.result {
                     case .success(let processed):
                         finishFrame(outcome.photo, processed: processed, bytes: outcome.bytes, start: outcome.start)
+                        unnotifiedImages += 1
+                        if unnotifiedImages >= 12 || activeWorkers == 0 { flushImages() }
                     case .failure(let error):
                         failed.insert(outcome.photo.indexID)
                         record("skipping \(outcome.photo.filename) for now: \(error)")
@@ -623,11 +614,11 @@ final class CameraSessionModel {
                             if let decoded {
                                 thumbnailsOnDisk.insert(photo.indexID)
                                 thumbnailMemoryCache.setObject(decoded, forKey: photo.indexID as NSString)
-                                unnotifiedThumbs += 1
-                                if unnotifiedThumbs >= 8 { flushThumbs() }
+                                unnotifiedImages += 1
+                                if unnotifiedImages >= 12 { flushImages() }
                             }
                         } catch  where Self.isConnectionLoss(error) {
-                            flushThumbs()
+                            flushImages()
                             lostConnection(error)
                             return
                         } catch {
@@ -635,7 +626,7 @@ final class CameraSessionModel {
                         }
 
                     case .preview(let photo):
-                        flushThumbs()
+                        flushImages()
                         while activeWorkers >= 3, let done = await group.next() { consume(done) }
                         guard !Task.isCancelled else { break }
                         let id = photo.indexID
@@ -674,8 +665,8 @@ final class CameraSessionModel {
                         }
                     }
                 }
-                flushThumbs()
                 while let done = await group.next() { consume(done) }
+                flushImages()
             }
             if !Task.isCancelled { record("all \(photos.count) frames cached — safe to disconnect") }
         }
@@ -688,9 +679,8 @@ final class CameraSessionModel {
         let wasNew = previews[photo.indexID] == nil && !previewsOnDisk.contains(photo.indexID)
         previews[photo.indexID] = processed.previewURL
         previewsOnDisk.insert(photo.indexID)
-        if wasNew, photosByIndexID[photo.indexID] != nil { cachedCount += 1 }
+        if wasNew, photosByIndexID[photo.indexID] != nil { liveCachedCount += 1 }
         onFrameCached?(photo, processed.record, processed.faces)
-        onImagesChanged?()
         let elapsed = ContinuousClock.now - start
         let detail =
             processed.record.map {

@@ -45,6 +45,8 @@ final class AppModel {
     /// update HUD badges without re-diffing the whole collection.
     private(set) var indexRevision = 0
     @ObservationIgnored private var itemByID: [String: CullItem] = [:]
+    @ObservationIgnored private var burstIDByAssetID: [String: String] = [:]
+    @ObservationIgnored private var currentBestByBurstID: [String: String] = [:]
     /// Time direction + best-first, remembered across launches.
     var orderSettings: OrderSettings = AppModel.savedOrderSettings {
         didSet {
@@ -200,6 +202,7 @@ final class AppModel {
         }
         // Newest first.
         items.sort { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+        rebuildItemLookup()
 
         intentLog = (try? store.makeIntentLog(forSession: session.id)) ?? IntentLog()
         refreshVerdictState()
@@ -236,6 +239,8 @@ final class AppModel {
         orderRevision += 1
         indexRevision += 1
         itemByID = [:]
+        burstIDByAssetID = [:]
+        currentBestByBurstID = [:]
         intentLog = IntentLog()
         refreshVerdictState()
         indexingProgress = (0, 0)
@@ -319,24 +324,47 @@ final class AppModel {
             if indexingProgress != progress { indexingProgress = progress }
         }
         if !pendingIndexBatch.isEmpty {
-            for (id, record) in pendingIndexBatch { index[id] = record }
+            var touchedBurst = false
+            for (id, record) in pendingIndexBatch {
+                index[id] = record
+                if burstIDByAssetID[id] != nil { touchedBurst = true }
+            }
             pendingIndexBatch.removeAll(keepingCapacity: true)
             indexRevision += 1
-            scheduleRecluster()
+            if touchedBurst, orderSettings.bestFirst {
+                scheduleBestRefresh()
+            }
         }
     }
 
     // MARK: - Clustering (per session)
 
-    /// Re-sorts time clusters with whatever feature prints exist so far.
-    private func scheduleRecluster() {
+    /// Re-evaluates burst leaders when new Vision/AF scores arrive for burst
+    /// members; skips rebuilding the 4,000-photo `CullOrder` if leaders match.
+    private func scheduleBestRefresh() {
         guard reclusterTask == nil else { return }
         reclusterTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))  // debounce streaming updates
+            try? await Task.sleep(for: .seconds(1))
             guard let self, !Task.isCancelled else { return }
             self.reclusterTask = nil
-            self.recluster()
+            self.refreshBurstLeadersIfNeeded()
         }
+    }
+
+    private func refreshBurstLeadersIfNeeded() {
+        guard currentSession != nil, orderSettings.bestFirst else { return }
+        var nextBest: [String: String] = [:]
+        for burst in burstGroups where burst.count > 1 {
+            if let bestID = bestMemberID(among: burst.assetIDs) {
+                nextBest[burst.id] = bestID
+            }
+        }
+        guard nextBest != currentBestByBurstID else { return }
+        rebuildOrder(pinning: true)
+    }
+
+    private func rebuildItemLookup() {
+        itemByID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     }
 
     private func recluster(forceOrderRebuild: Bool = false) {
@@ -364,7 +392,14 @@ final class AppModel {
             )
         )
         let groupsChanged = newGroups != burstGroups
-        if groupsChanged { burstGroups = newGroups }
+        if groupsChanged {
+            burstGroups = newGroups
+            var mapping: [String: String] = [:]
+            for group in newGroups where group.count > 1 {
+                for id in group.assetIDs { mapping[id] = group.id }
+            }
+            burstIDByAssetID = mapping
+        }
         rebuildOrder(force: forceOrderRebuild)
 
         if groupsChanged, let store {
@@ -388,10 +423,11 @@ final class AppModel {
     /// the burst on screen in the pager (re-ranking it as signals stream in
     /// moved frames under the user mid-scroll); an explicit re-sort doesn't.
     private func rebuildOrder(pinning: Bool = true, force: Bool = false) {
-        itemByID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        if itemByID.count != items.count { rebuildItemLookup() }
         let bursts = burstGroups.filter { $0.count > 1 }
         var best: [String: String] = [:]
         for burst in bursts { best[burst.id] = bestMemberID(among: burst.assetIDs) }
+        currentBestByBurstID = best
         let pinned = pinning ? pagerAnchorID.flatMap { order.stack(containing: $0) } : nil
         let visiblePhotos: [(id: String, date: Date?)] =
             showUnratedOnly
@@ -640,6 +676,7 @@ final class AppModel {
             items.sort { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
         }
         guard !fresh.isEmpty || !gone.isEmpty else { return }
+        rebuildItemLookup()
         recluster(forceOrderRebuild: true)
         refreshSessionList()
     }

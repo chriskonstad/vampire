@@ -56,6 +56,11 @@ final class PagerImageLoader {
         core.image(for: itemID)
     }
 
+    /// True while any frame in the active ±4 window still lacks its full preview.
+    var needsUpstreamRefresh: Bool {
+        window.isEmpty || window.contains { !core.hasFullImage(for: $0) }
+    }
+
     /// Upstream pixels landed (e.g. camera preview finished over Wi-Fi):
     /// reset retry exhaustion so the frame on screen re-requests immediately.
     func noteUpstreamChanged() {

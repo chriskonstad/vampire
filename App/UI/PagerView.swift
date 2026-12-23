@@ -103,7 +103,9 @@ struct PagerView: View {
             focusLoader()
         }
         .onChange(of: model.imageRevision) { _, _ in
-            // Camera frames landed in the cache: clear retry exhaustion and upgrade stand-ins.
+            // Camera frames landed in the cache: only refocus if our ±4 window
+            // still needs full previews, avoiding 4,000-photo churn off-window.
+            guard loader?.needsUpstreamRefresh == true else { return }
             loader?.noteUpstreamChanged()
             focusLoader()
         }
@@ -784,10 +786,7 @@ struct PagerView: View {
 
     /// Every photo kept or rejected ("maybe" still counts as undecided).
     private var allDecided: Bool {
-        model.items.allSatisfy { item in
-            let verdict = model.verdict(for: item)
-            return verdict == .keep || verdict == .reject
-        }
+        !model.items.isEmpty && model.unratedCount == 0
     }
 
     private func isUndecided(_ item: CullItem) -> Bool {

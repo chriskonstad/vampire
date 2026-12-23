@@ -90,7 +90,7 @@ struct SessionView: View {
         private func openDemoPager() {
             let index = UserDefaults.standard.integer(forKey: "demo.pagerIndex") - 1
             guard index >= 0, index < model.items.count, pagerIndex == nil else { return }
-            guard model.camera.cachedCount >= model.items.count else { return }
+            guard model.camera.cachedCount >= min(24, model.items.count) else { return }
             pagerIndex = PagerDestination(id: index)
             UserDefaults.standard.removeObject(forKey: "demo.pagerIndex")
         }
@@ -180,7 +180,7 @@ struct SessionView: View {
             if model.isCameraSession {
                 // Import = Apply for the card: keepers' full RAWs into
                 // Photos. Nothing is deleted anywhere, so no confirmation.
-                let pending = model.camera.pendingImports.count
+                let pending = model.camera.pendingImportCount
                 Button(pending > 0 ? "Import \(pending)" : "Import") { model.importKeepers() }
                     .bold()
                     .disabled(pending == 0 || model.camera.importProgress != nil)
